@@ -28,20 +28,16 @@ function sessionDouble(
 }
 
 describe("compact_context tool", () => {
-	test("declares only a message input", () => {
+	test("declares an empty input schema", () => {
 		const tool = compactContextTool({});
 		expect(tool.name).toBe("compact_context");
-		expect(tool.input).toEqual({
-			type: "object",
-			properties: { message: { type: "string" } },
-			required: ["message"],
-		});
+		expect(tool.input).toEqual({ type: "object", properties: {} });
 	});
 
-	test("compacts the calling session then posts the message as a steer prompt", async () => {
+	test("compacts the calling session then posts a continue steer prompt", async () => {
 		const { session, calls } = sessionDouble();
 		const result = await compactContextTool(session).execute(
-			{ message: "Resume from the summary." },
+			{},
 			toolContext("s-42"),
 		);
 
@@ -49,7 +45,7 @@ describe("compact_context tool", () => {
 		expect(calls.prompt).toEqual([
 			{
 				sessionID: "s-42",
-				text: "Resume from the summary.",
+				text: "continue",
 				delivery: "steer",
 			},
 		]);
@@ -63,7 +59,7 @@ describe("compact_context tool", () => {
 		});
 		const { session, calls } = sessionDouble({ compactError: conflict });
 		const result = await compactContextTool(session).execute(
-			{ message: "Continue." },
+			{},
 			toolContext("s-1"),
 		);
 
@@ -76,7 +72,7 @@ describe("compact_context tool", () => {
 		conflict.name = "PromptConflictError";
 		const { session, calls } = sessionDouble({ promptError: conflict });
 		const result = await compactContextTool(session).execute(
-			{ message: "Continue." },
+			{},
 			toolContext("s-1"),
 		);
 
@@ -89,7 +85,7 @@ describe("compact_context tool", () => {
 			compactError: new Error("socket exploded"),
 		});
 		const result = await compactContextTool(session).execute(
-			{ message: "Continue." },
+			{},
 			toolContext("s-1"),
 		);
 
@@ -97,33 +93,16 @@ describe("compact_context tool", () => {
 		expect(result.content).toContain("failed");
 	});
 
-	test("a missing or empty message is rejected before touching the session", async () => {
-		const { session, calls } = sessionDouble();
-		const tool = compactContextTool(session);
-		const empty = await tool.execute({ message: "" }, toolContext("s-1"));
-		const absent = await tool.execute({}, toolContext("s-1"));
-
-		expect(calls.order).toEqual([]);
-		expect(empty.content).toContain("message");
-		expect(absent.content).toContain("message");
-	});
-
 	test("a missing calling session is rejected before touching the session", async () => {
 		const { session, calls } = sessionDouble();
-		const result = await compactContextTool(session).execute(
-			{ message: "Continue." },
-			{},
-		);
+		const result = await compactContextTool(session).execute({}, {});
 
 		expect(calls.order).toEqual([]);
 		expect(result.content).toContain("session");
 	});
 
 	test("a host without compact and prompt returns a failure", async () => {
-		const result = await compactContextTool({}).execute(
-			{ message: "Continue." },
-			toolContext("s-1"),
-		);
+		const result = await compactContextTool({}).execute({}, toolContext("s-1"));
 
 		expect(result.content).toContain("does not support");
 	});

@@ -21,7 +21,9 @@ Single-context repo (most repos):
 │   ├── ADR-001-inject-warnings.md
 │   ├── ADR-002-self-compact-tool-and-message.md
 │   ├── ADR-003-runtime-autodetection.md
-│   └── ADR-004-v2-only-rewrite.md
+│   ├── ADR-004-v2-only-rewrite.md
+│   ├── ADR-005-self-compact-tool.md
+│   └── ADR-006-compact-continue-prompt.md
 └── src/
 ```
 

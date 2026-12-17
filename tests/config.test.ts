@@ -102,6 +102,10 @@ describe("resolveOptions", () => {
 
 	test("the default message uses the compact_context tool, not a shell command", () => {
 		expect(DEFAULTS.message).toContain("compact_context");
+		expect(DEFAULTS.message).toContain(
+			"2. Call the compact_context tool to compact and continue.",
+		);
+		expect(DEFAULTS.message).not.toMatch(/continuation message/i);
 		expect(DEFAULTS.message).not.toContain("opencode api");
 		expect(DEFAULTS.message).not.toContain("/api/session/");
 	});

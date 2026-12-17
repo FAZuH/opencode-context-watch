@@ -30,7 +30,7 @@ export const DEFAULTS: Required<ContextWatchOptions> = {
 	verbose: false,
 	message: `[context-watch] Context {usage} is above this session's threshold.
 1. Persist only what your workflow requires: scratch space, memory, or task notes. Do not create a git commit unless the task asks for one.
-2. Call the compact_context tool with one continuation message describing how to resume the task from the summary.`,
+2. Call the compact_context tool to compact and continue.`,
 };
 
 const CONFIG_KEYS = new Set(Object.keys(DEFAULTS));

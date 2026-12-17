@@ -13,7 +13,7 @@ split along; use them in code, docs and reviews.
 | **Rearm** | Log rule: a band re-logs only after rising `rearmPercent` points or `rearmTokens` tokens since the last log. The rearm NEVER gates the injection. |
 | **Warning injection** | The transient synthetic user message appended to the current hook call's message list while above a band. Never persisted, so it is appended on EVERY above-threshold request. The default tells the agent to call `compact_context`. |
 | **Config problem** | A `{ key, message }` validation failure from `resolveOptions`; console-logged, the key falls back to its default. |
-| **Compaction** | Freeing context by summarizing the session. OpenCode performs it; the plugin's `compact_context` tool admits it and then posts a steer prompt with the continuation text. |
+| **Compaction** | Freeing context by summarizing the session. OpenCode performs it; the plugin's `compact_context` tool admits it and then posts a `continue` steer prompt. |
 
 ## Module map
 

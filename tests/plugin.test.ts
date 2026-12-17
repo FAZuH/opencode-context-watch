@@ -765,8 +765,6 @@ describe("settings RPC and live settings", () => {
 });
 
 describe("compact_context registration", () => {
-	const CONTINUATION = "Resume the task from the summary.";
-
 	test("setup registers the tool and disposes it on cleanup", async () => {
 		const fake = await start({ tool: true, models: MODELS });
 		expect(fake.toolDefinition()?.name).toBe("compact_context");
@@ -778,16 +776,13 @@ describe("compact_context registration", () => {
 	test("the registered tool resolves the session from the execute context", async () => {
 		const fake = await start({ tool: true, models: MODELS });
 		const tool = fake.toolDefinition() as ToolDefinition;
-		const result = await tool.execute(
-			{ message: CONTINUATION },
-			{ sessionID: "s-9" },
-		);
+		const result = await tool.execute({}, { sessionID: "s-9" });
 
 		expect(fake.calls().compact).toEqual([{ sessionID: "s-9" }]);
 		expect(fake.calls().prompt).toEqual([
 			{
 				sessionID: "s-9",
-				text: CONTINUATION,
+				text: "continue",
 				delivery: "steer",
 			},
 		]);
@@ -805,10 +800,7 @@ describe("compact_context registration", () => {
 			compactFails: conflict,
 		});
 		const tool = fake.toolDefinition() as ToolDefinition;
-		const result = await tool.execute(
-			{ message: CONTINUATION },
-			{ sessionID: "s-9" },
-		);
+		const result = await tool.execute({}, { sessionID: "s-9" });
 
 		expect(fake.calls().prompt).toEqual([]);
 		expect(result.content).toContain("already pending");
