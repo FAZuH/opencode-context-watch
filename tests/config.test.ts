@@ -10,7 +10,7 @@ describe("resolveOptions", () => {
 		expect(options).toEqual(DEFAULTS);
 	});
 
-	test("valid options are applied verbatim", () => {
+	test("valid options are applied and compactModel refs are canonicalized", () => {
 		const { options, problems } = resolveOptions({
 			warnPercent: 0.5,
 			warnTokens: 42,
@@ -19,6 +19,7 @@ describe("resolveOptions", () => {
 			rearmTokens: 2,
 			verbose: true,
 			message: "hi",
+			compactModel: { providerID: "acme", id: "fast", variant: "low" },
 		});
 		expect(problems).toEqual([]);
 		expect(options).toEqual({
@@ -29,7 +30,61 @@ describe("resolveOptions", () => {
 			rearmTokens: 2,
 			verbose: true,
 			message: "hi",
+			compactModel: { providerID: "acme", id: "fast", variant: "low" },
 		});
+	});
+
+	test("compactModel defaults to null, accepts null, and rejects malformed refs", () => {
+		expect(DEFAULTS.compactModel).toBeNull();
+		expect(resolveOptions(undefined).options.compactModel).toBeNull();
+		expect(
+			resolveOptions({ compactModel: null }).options.compactModel,
+		).toBeNull();
+		expect(
+			resolveOptions({ compactModel: { providerID: "acme", id: "tiny" } })
+				.options.compactModel,
+		).toEqual({ providerID: "acme", id: "tiny" });
+		expect(
+			resolveOptions({
+				compactModel: { providerID: "acme", id: "tiny", variant: "low" },
+			}).options.compactModel,
+		).toEqual({ providerID: "acme", id: "tiny", variant: "low" });
+		const padded = resolveOptions({
+			compactModel: {
+				providerID: " acme ",
+				id: " tiny ",
+				variant: " low ",
+			},
+		});
+		expect(padded.problems).toEqual([]);
+		expect(padded.options.compactModel).toEqual({
+			providerID: "acme",
+			id: "tiny",
+			variant: "low",
+		});
+
+		const valid = { providerID: "acme", id: "tiny" };
+		const invalid = [
+			"acme/tiny",
+			[],
+			[valid],
+			{},
+			{ providerID: "acme" },
+			{ id: "tiny" },
+			{ providerID: "", id: "tiny" },
+			{ providerID: "  ", id: "tiny" },
+			{ providerID: "acme", id: "" },
+			{ providerID: 1, id: "tiny" },
+			{ providerID: "acme", id: "tiny", variant: "" },
+			{ providerID: "acme", id: "tiny", variant: 1 },
+			{ ...valid, extra: true },
+		];
+		for (const compactModel of invalid) {
+			const resolved = resolveOptions({ compactModel, warnTokens: 42 });
+			expect(resolved.options.compactModel).toBeNull();
+			expect(resolved.options.warnTokens).toBe(42);
+			expect(resolved.problems.map((p) => p.key)).toEqual(["compactModel"]);
+		}
 	});
 
 	test("a percent-style warnPercent is normalized to a fraction", () => {

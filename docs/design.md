@@ -9,9 +9,10 @@ decision and the supersession of ADR-001, ADR-002, and ADR-003.
 
 ## Runtime contracts
 
-The first eight rows were probed on OpenCode 2.0.16 (2026-09-25). The tool rows
-were probed on 2.3.0 (2026-11-20; see
-[the API findings](research/2026-11-20-compact-tool-api.md)).
+The base context rows were probed on OpenCode 2.0.16 (2026-09-25). The tool
+rows were probed on 2.3.0 (2026-11-20; see
+[the API findings](research/2026-11-20-compact-tool-api.md)); the model-switch
+and session-model rows come from the 2.3.0 promise API.
 
 | Member | Shape | Used for |
 |--------|-------|----------|
@@ -26,6 +27,8 @@ were probed on 2.3.0 (2026-11-20; see
 | `await ctx.tool.transform(cb)` | resolves `{ dispose() }`; `cb(editor)` is synchronous and `editor.add(definition)` registers a tool | the `compact_context` tool |
 | tool `execute(input, context)` | `context.sessionID` is the calling session; returns `{ content: string }` | session resolution and the result |
 | `await ctx.session.compact({ sessionID })` | admits a compaction and wakes the runner; rejects with `CompactionConflictError` | start the compaction |
+| `await ctx.session.switchModel({ sessionID, model })` | `model: { providerID, id, variant? }`; applies from the next model call | switch to the compact model and restore the original |
+| `ctx.session.get({ sessionID })` | resolves the session record (wrapped as `{ data }` by the service client); its `model` is `{ id, providerID, variant }` | read the original model before switching; window/status fallback |
 | `await ctx.session.prompt({ sessionID, text, delivery: "steer" })` | admits a user message; rejects with `PromptConflictError` | post `continue` after the summary |
 
 `session.usage.updated` also arrives on that stream. It is cumulative
@@ -33,9 +36,10 @@ consumption for the whole session, not the current context size, so the plugin
 ignores it.
 
 The tool's `input` is an empty raw JSON Schema object with no properties or
-required fields. No `output` schema is registered. `ctx.tool` and the two
+required fields. No `output` schema is registered. `ctx.tool` and the
 session commands are optional in the structural types: a host without them
-still loads the plugin, and the tool reports a short failure result when called.
+still loads the plugin, and the tool reports a short failure result when called
+or falls back to the no-override flow without switching models.
 
 ## Architecture
 
@@ -44,9 +48,9 @@ setup ──► resolveOptions(ctx.options)          → log option problems onc
       ──► ctx.model.list().data                 → "providerID/modelID" → context window
       ──► ctx.event.subscribe({ signal })       → sessionID → last step usage
       ──► ctx.session.hook("context", cb)       → readSettings(ctx.options) → assess → append warning
-      ──► ctx.tool.transform(cb)               → compact_context tool
+      ──► ctx.tool.transform(cb)               → compact_context tool (live settings, pending overrides)
       ──► ctx.rpc.register(contract, handlers)  → status / getSettings / setSetting + events
-      └─► returns cleanup: abort stream, dispose both registrations
+      └─► returns cleanup: abort stream, dispose both registrations, best-effort model restore
 ```
 
 `readSettings(ctx.options)` runs fresh on each hook and RPC call, so stored
@@ -125,12 +129,57 @@ the first one would show the warning in that step and lose it on the next
 ## Compaction and session state
 
 The `compact_context` tool is the plugin's one compaction trigger. It takes no
-input; it reads `sessionID` from the tool context, admits the compaction with
-`ctx.session.compact`, then posts `continue` with
-`ctx.session.prompt({ delivery: "steer" })`. Both calls are admit-and-wake and
-return before the work finishes. The inbox runs the compaction first and keeps
-the steer text verbatim after the checkpoint. Conflicts and other failures
-return a short `{ content }` result instead of throwing into the session loop.
+input; it reads `sessionID` from the tool context, reads the effective settings
+fresh at execution time, admits the compaction with `ctx.session.compact`, then
+posts `continue` with `ctx.session.prompt({ delivery: "steer" })`. Both calls
+are admit-and-wake and return before the work finishes. The inbox runs the
+compaction first and keeps the steer text verbatim after the checkpoint.
+Conflicts and other failures return a short `{ content }` result instead of
+throwing into the session loop.
+
+### Compact model override
+
+`compactModel` is `{ providerID, id, variant? } | null` (default `null`). When
+it is `null` or absent, `compact_context` keeps the behavior above and makes no
+`session.switchModel` calls.
+
+When a compact model is set, the tool is manual-`compact_context` only:
+
+1. It reads the original model with `session.get`. If the host lacks
+   `session.switchModel` or `session.get` (a warning is logged once), or the
+   session model cannot be read, it falls back to the no-override flow without
+   switching.
+2. If the original model already equals the compact model (`providerID`, `id`,
+   and `variant`), it uses the no-override flow and stores no pending override.
+3. It switches to the compact model with `session.switchModel` before
+   `session.compact`. A switch failure skips compaction and returns a short
+   failure result.
+4. If `session.compact` rejects (conflict or any failure), it restores the
+   original model immediately with `session.switchModel`, logs a restore
+   failure if any, and returns the existing conflict/failure result.
+5. On admission success it stores a pending override `{ original, compact }`
+   for the session and returns without restoring or posting `continue`.
+
+A pending or in-flight override for the same session blocks any later
+`compact_context` call even if `compactModel` has since been cleared to
+`null`, returning `Compaction already pending; retry.` without touching the
+model, so a later call cannot clobber the earlier pending state.
+
+On `session.compaction.ended` the pending override is cleared once, the current
+session model is read with `session.get` when available, and the original model
+is restored if the session is still on the compact model (or the model cannot be
+checked). If the current model differs, the user switched it manually, so the
+restore is skipped to avoid clobbering it and the continuation still queues.
+After a successful (or skipped) restore the tool posts the same `continue` steer
+prompt. A restore failure is logged and skips the continuation; a prompt failure
+is logged. On `session.compaction.failed` the pending override is cleared, the
+same checked restore runs, and no continuation is queued. On `session.deleted`
+the pending override is cleared without a restore. On plugin cleanup, pending
+overrides are cleared and each original model is restored best-effort; failures
+are logged and cleanup never rejects.
+
+Host threshold auto-compaction is not overridden: it resolves its model before
+publishing `session.compaction.started`, so a plugin cannot switch it reliably.
 
 `session.compaction.started` marks the session as compacting. The context hook
 returns without injecting until `session.compaction.ended` or
@@ -138,7 +187,7 @@ returns without injecting until `session.compaction.ended` or
 session's `usage` and `lastWarned` entries: the pre-compaction sample describes a
 context that no longer exists, so the first post-compaction request waits for a
 fresh `session.step.ended`. `session.deleted` drops the same entries plus the
-compacting mark.
+compacting mark and any pending override.
 
 ## Sidebar status and settings RPC
 
@@ -155,11 +204,14 @@ the warning path must work on a host with no RPC.
 
 `getSettings()` returns the flat effective settings object (`sidebar`,
 `warnPercent`, `warnTokens`, `windowTokens`, `rearmPercent`, `rearmTokens`,
-`verbose`, `message`). `setSetting({ key, value })` validates one key, writes
-it atomically to the settings file, returns `{ ok, error? }`, and on success
-emits `settingsChanged` with `{ settings }` before returning. Invalid keys and
-values return an error without writing. The existing `status` method and
-`changed` event schemas are unchanged.
+`verbose`, `message`, `compactModel`). `setSetting({ key, value })` validates
+one key, writes it atomically to the settings file, returns `{ ok, error? }`,
+and on success emits `settingsChanged` with `{ settings }` before returning.
+The settings schema and `settingsChanged` payload include `compactModel`;
+invalid keys and values return an error without writing. `compactModel` is
+carried as an object or `null`, and the UI lists enabled models from the host's
+own `Models.List()` / `GET /api/model`; the plugin adds no model-list RPC.
+The existing `status` method and `changed` event schemas are unchanged.
 
 The report plugin's TUI sidebar consumes this contract. It keeps its own copy
 of the schema, subscribes to `changed` and `settingsChanged`, asks for
@@ -194,8 +246,10 @@ A missing file is silent. A malformed file logs `[context-watch]` and falls
 back; an invalid stored key logs and falls back to its `ctx.options` value then
 the default. Unknown keys in the file are ignored. `setSetting` accepts
 strict types: numbers (and `null` where allowed) for numeric config keys,
-booleans for booleans, a non-empty string for `message`, and returns a stable
-error without writing for an invalid key or value.
+booleans for booleans, a non-empty string for `message`, a `compactModel` ref
+object (`providerID`/`id` non-empty strings, optional non-empty `variant`, no
+extra keys; stored fields are trimmed) or `null`, and returns a stable error
+without writing for an invalid key or value.
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -207,6 +261,7 @@ error without writing for an invalid key or value.
 | `verbose` | `false` | Log every context warning to the service log. |
 | `message` | default template | Injection template; placeholders `{usage}` `{percent}` `{tokens}` `{window}`. |
 | `sidebar` | `true` | Show the TUI sidebar section. |
+| `compactModel` | `null` | Model ref `{ providerID, id, variant? }` for manual `compact_context` compaction; `null` disables model switching. |
 
 A rejected value is written to the OpenCode service log with `console.error`
 as `[context-watch] <key>: <message>`; unknown option keys and a non-object
@@ -226,8 +281,16 @@ these lines are only visible in a service log or terminal run.
 - The context hook body cannot throw: every input is validated (`usageTotal`
   returns `undefined` without a sample, `assess` ignores a missing window).
 - The `compact_context` tool returns a short `{ content }` result for a missing
-  calling session, a host without session compaction, and a conflict or failure
-  from either session call. It never throws into the session loop.
+  calling session, a host without session compaction, a switch failure, a
+  pending override, and a conflict or failure from either session call. It never
+  throws into the session loop.
+- With a compact model set, a host without `switchModel`/`get`, a model read
+  failure, or a missing session model logs a `[context-watch]` line and falls
+  back to the no-override flow without switching. A switch failure skips
+  compaction; a failed or conflicting admission restores the original model
+  immediately. A restore failure on `session.compaction.ended`/`.failed` is
+  logged and the continuation is not queued. Cleanup restore failures are logged
+  and never reject.
 
 ## Verification
 

@@ -70,7 +70,13 @@ hand-edit or delete it here; change it centrally and run
   `{ data }` by the service client); its `model` is `{ id, providerID,
   variant }`. `session.step.ended` carries no model, so this is the fallback
   window source for a status call answered by another project instance.
-- `ctx.tool.transform` registers the `compact_context` tool with an empty input schema; it reads `context.sessionID`, then compacts and posts a `continue` steer prompt, returning `{ content }`.
+- On 2.3.0 `ctx.session.switchModel({ sessionID, model: { providerID, id,
+  variant? } })` exists (`POST /api/session/:sessionID/model`, applied from the
+  next model call), and `ctx.model.list()` wraps `GET /api/model` (enabled
+  models). The compact-model override reads the original model from
+  `session.get` before switching and restores it from compaction events; those
+  members are structural optional fields in `src/types.ts`, not package types.
+- `ctx.tool.transform` registers the `compact_context` tool with an empty input schema; it reads `context.sessionID`, then compacts and posts a `continue` steer prompt, returning `{ content }`. With `compactModel` set, it switches before compaction, restores on `session.compaction.ended`/`.failed`/admission failure, queues `continue` only after restore on ended, and never overrides host auto-compaction. A pending or in-flight override blocks a later `compact_context` call even after `compactModel` is cleared to `null`.
 
 ## Critical Implementation Notes
 
@@ -90,8 +96,13 @@ hand-edit or delete it here; change it centrally and run
   re-serializes the whole transcript on every request.
 - `session.compaction.started` suppresses the warning. `ended` and `failed` drop
   the session's `usage` and `lastWarned` entries, so a pre-compaction sample
-  cannot leak into the first post-compaction request. `session.deleted` prunes
-  the same state plus the compacting mark.
+  cannot leak into the first post-compaction request. A pending compact-model
+  override is cleared once on `ended`/`failed`; `ended` restores the original
+  model only if the session is still on the compact model (skipping a user's
+  later switch), then queues `continue` only if restore succeeds; `failed`
+  restores without continuing. `session.deleted` prunes the same state plus the
+  compacting mark and pending override; cleanup clears pending overrides and
+  best-effort restores.
 - `ctx.session.get({ sessionID }).tokens` is the CUMULATIVE session total (it
   equals `session.usage.updated`), not the per-step context size. It is not a
   usable sample.
@@ -111,10 +122,14 @@ hand-edit or delete it here; change it centrally and run
   settings reads do not repeat those logs. `resolveOptions` also normalizes
   stored values, and `warnPercent` is persisted as a fraction.
 - `getSettings` returns the flat effective settings object, including `sidebar`
-  (default `true`); `setSetting` accepts strict types, returns
-  `{ ok, error? }`, and emits `settingsChanged` `{ settings }` on success.
-  `warnPercent`, `warnTokens`, and `windowTokens` accept `null` (disabling the
-  band where applicable); `message` must be a non-empty string.
+  (default `true`) and `compactModel` (default `null`); `setSetting` accepts
+  strict types, returns `{ ok, error? }`, and emits `settingsChanged`
+  `{ settings }` on success. `warnPercent`, `warnTokens`, and `windowTokens`
+  accept `null` (disabling the band where applicable); `message` must be a
+  non-empty string; `compactModel` is `null` or `{ providerID, id, variant? }`
+  with non-empty providerID/id and optional non-empty variant, no extra keys;
+  stored fields are trimmed. A stored `compactModel: null` clears an `options`
+  override.
 - Sidebar visibility is the server `sidebar` setting. The TUI migrates legacy
   host storage `context-watch-view-v1` once (a hidden sidebar stays hidden) and
   marks it consumed (`shown = true`) after migration. `/context-watch` writes

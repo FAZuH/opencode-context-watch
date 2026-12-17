@@ -6,6 +6,10 @@
  * value. No filesystem, no environment: opencode owns both now.
  */
 
+import type { ModelRef } from "./types";
+
+export type CompactModel = ModelRef | null;
+
 export interface ContextWatchOptions {
 	warnPercent?: number | null;
 	warnTokens?: number | null;
@@ -14,6 +18,7 @@ export interface ContextWatchOptions {
 	rearmTokens?: number;
 	verbose?: boolean;
 	message?: string;
+	compactModel?: CompactModel;
 }
 
 export interface ConfigProblem {
@@ -31,7 +36,49 @@ export const DEFAULTS: Required<ContextWatchOptions> = {
 	message: `[context-watch] Context {usage} is above this session's threshold.
 1. Persist only what your workflow requires: scratch space, memory, or task notes. Do not create a git commit unless the task asks for one.
 2. Call the compact_context tool to compact and continue.`,
+	compactModel: null,
 };
+
+export const COMPACT_MODEL_EXPECTED =
+	"a model ref with non-empty providerID and id and optional non-empty variant, or null";
+
+const COMPACT_MODEL_KEYS = new Set(["providerID", "id", "variant"]);
+
+export function parseCompactModel(
+	value: unknown,
+): { ok: true; value: CompactModel } | { ok: false } {
+	if (value === null) return { ok: true, value: null };
+	if (typeof value !== "object" || Array.isArray(value)) return { ok: false };
+	const record = value as Record<string, unknown>;
+	for (const key of Object.keys(record)) {
+		if (!COMPACT_MODEL_KEYS.has(key)) return { ok: false };
+	}
+	const providerID = record.providerID;
+	const id = record.id;
+	const variant = record.variant;
+	if (
+		typeof providerID !== "string" ||
+		providerID.trim().length === 0 ||
+		typeof id !== "string" ||
+		id.trim().length === 0
+	) {
+		return { ok: false };
+	}
+	if (
+		variant !== undefined &&
+		(typeof variant !== "string" || variant.trim().length === 0)
+	) {
+		return { ok: false };
+	}
+	return {
+		ok: true,
+		value: {
+			providerID: providerID.trim(),
+			id: id.trim(),
+			...(variant !== undefined ? { variant: variant.trim() } : {}),
+		},
+	};
+}
 
 const CONFIG_KEYS = new Set(Object.keys(DEFAULTS));
 
@@ -144,6 +191,19 @@ export function resolveOptions(raw: unknown): {
 		}
 	}
 
+	let compactModel: CompactModel = DEFAULTS.compactModel;
+	if (conf.compactModel !== undefined) {
+		const parsed = parseCompactModel(conf.compactModel);
+		if (parsed.ok) {
+			compactModel = parsed.value;
+		} else {
+			problems.push({
+				key: "compactModel",
+				message: `must be ${COMPACT_MODEL_EXPECTED} (got ${JSON.stringify(conf.compactModel)})`,
+			});
+		}
+	}
+
 	return {
 		options: {
 			warnPercent:
@@ -158,6 +218,7 @@ export function resolveOptions(raw: unknown): {
 			rearmTokens,
 			verbose,
 			message,
+			compactModel,
 		},
 		problems,
 	};

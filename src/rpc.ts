@@ -12,6 +12,16 @@ const SETTINGS_SCHEMA = {
 		rearmTokens: { type: "number" },
 		verbose: { type: "boolean" },
 		message: { type: "string" },
+		compactModel: {
+			type: ["object", "null"],
+			properties: {
+				providerID: { type: "string" },
+				id: { type: "string" },
+				variant: { type: "string" },
+			},
+			required: ["providerID", "id"],
+			additionalProperties: false,
+		},
 	},
 	required: [
 		"sidebar",
@@ -22,6 +32,7 @@ const SETTINGS_SCHEMA = {
 		"rearmTokens",
 		"verbose",
 		"message",
+		"compactModel",
 	],
 	additionalProperties: false,
 } as const;
@@ -91,7 +102,7 @@ export const Contract = {
 			schema: {
 				type: "object",
 				properties: {
-					settings: { type: "object", additionalProperties: true },
+					settings: SETTINGS_SCHEMA,
 				},
 				required: ["settings"],
 				additionalProperties: false,

@@ -27,6 +27,12 @@ export interface ModelInfo {
 	limit?: { context?: number };
 }
 
+export interface ModelRef {
+	providerID: string;
+	id: string;
+	variant?: string;
+}
+
 /** A message in the `context` hook's assembled list. The plugin only appends
  * to it; the rest of the runtime shape is deliberately not modelled. */
 export interface ContextMessage {
@@ -51,6 +57,11 @@ export interface RpcRegistration {
 }
 
 export interface SessionCommands {
+	get?(input: { sessionID: string }): Promise<unknown>;
+	switchModel?(input: {
+		sessionID: string;
+		model: { providerID: string; id: string; variant?: string };
+	}): Promise<unknown>;
 	compact?(input: { sessionID: string }): Promise<unknown>;
 	prompt?(input: {
 		sessionID: string;
@@ -90,7 +101,6 @@ export interface PluginContext {
 			name: "context",
 			callback: (event: ContextEvent) => void | Promise<void>,
 		): Promise<Registration>;
-		get?(input: { sessionID: string }): Promise<unknown>;
 	} & SessionCommands;
 	event: {
 		subscribe(options: {
