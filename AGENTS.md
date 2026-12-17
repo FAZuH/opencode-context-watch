@@ -97,11 +97,29 @@ hand-edit or delete it here; change it centrally and run
   usable sample.
 - Plugin `console.log`/`console.error` do not reach `opencode2 run --print-logs`
   output; the `verbose` line is only visible in a real service log.
-- Config comes only from `ctx.options`, resolved once at setup. There is no
-  config file, no env parsing, and no watcher. Invalid values fall back per key;
-  each problem is `console.error`-logged and the good keys still apply.
-- `warnPercent` and `warnTokens` accept `null` to disable a band.
-- Options are read at `setup`, so a config change needs an opencode restart.
+- Settings layer stored values over `ctx.options` over defaults. The file is
+  `settings.json` under `$OPENCODE_CONTEXT_WATCH_STATE_HOME` when non-empty,
+  otherwise `${XDG_STATE_HOME:-~/.local/state}/opencode/context-watch`. It is
+  read fresh on every context hook, status, and `getSettings` call, so file
+  edits apply live; `ctx.options` changes still need an opencode restart.
+- Reading never creates the file. `setSetting` writes atomically (mkdir -p,
+  sibling temp file, chmod 0600, rename) and preserves other stored keys;
+  missing files are silent, malformed files and invalid stored keys log
+  `[context-watch]` and fall back to `ctx.options` then the default, and
+  unknown stored keys are ignored.
+- `ctx.options` validation runs once at setup and logs each problem; fresh
+  settings reads do not repeat those logs. `resolveOptions` also normalizes
+  stored values, and `warnPercent` is persisted as a fraction.
+- `getSettings` returns the flat effective settings object, including `sidebar`
+  (default `true`); `setSetting` accepts strict types, returns
+  `{ ok, error? }`, and emits `settingsChanged` `{ settings }` on success.
+  `warnPercent`, `warnTokens`, and `windowTokens` accept `null` (disabling the
+  band where applicable); `message` must be a non-empty string.
+- Sidebar visibility is the server `sidebar` setting. The TUI migrates legacy
+  host storage `context-watch-view-v1` once (a hidden sidebar stays hidden) and
+  marks it consumed (`shown = true`) after migration. `/context-watch` writes
+  `setSetting` instead of host storage and also marks the legacy entry consumed
+  so it cannot reapply later.
 - The model-window map is built once at setup from `ctx.model.list().data`. A
   failed list is tolerated: the percent band is disabled and the tokens band
   still fires. Windows are keyed `providerID/modelID` from `event.model`.

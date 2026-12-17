@@ -2,14 +2,16 @@
 /**
  * Context Watch in the TUI: one sidebar section for the routed session.
  *
- * The server half owns the numbers; this half reads them over the plugin's own
- * RPC, so the status never depends on another plugin's copy of the contract.
- * The section is on by default; `/context-watch` toggles it.
+ * The server half owns the numbers and the sidebar setting; this half reads
+ * them over the plugin's own RPC, so the status never depends on another
+ * plugin's copy of the contract. The section is on by default;
+ * `/context-watch` toggles the server setting.
  */
 import { Show, createEffect, createSignal, onCleanup } from "solid-js";
 
 import { contextLine } from "./line";
 import { Contract } from "./rpc";
+import { LEGACY_SIDEBAR_STORAGE_KEY, createSidebarController } from "./sidebar";
 import type { ContextStatus } from "./status";
 
 function Section(props: {
@@ -72,8 +74,23 @@ export default {
 		const [contexts, setContexts] = createSignal<
 			Record<string, ContextStatus | undefined>
 		>({});
-		const [view, setView] = ctx.storage.store("context-watch-view-v1", {
+		const [sidebar, setSidebar] = createSignal(true);
+		const [legacy, setLegacy] = ctx.storage.store(LEGACY_SIDEBAR_STORAGE_KEY, {
 			initial: { shown: true },
+		});
+
+		const sidebarController = createSidebarController({
+			rpc,
+			legacy: {
+				get: () => legacy,
+				consume: () => {
+					// biome-ignore lint/suspicious/noExplicitAny: storage draft type is host-defined
+					setLegacy((draft: any) => {
+						draft.shown = true;
+					});
+				},
+			},
+			onChange: (value) => setSidebar(value),
 		});
 
 		const remember = (sessionID: string, status: ContextStatus) => {
@@ -93,6 +110,7 @@ export default {
 		};
 
 		let off: (() => void) | undefined;
+		let offSettings: (() => void) | undefined;
 		try {
 			// biome-ignore lint/suspicious/noExplicitAny: RPC event payload has no exported type
 			off = rpc.events.on("changed", (event: any) => {
@@ -103,7 +121,18 @@ export default {
 		} catch {
 			// No event stream: the section still polls while it is on screen.
 		}
-		onCleanup(() => off?.());
+		try {
+			// biome-ignore lint/suspicious/noExplicitAny: RPC event payload has no exported type
+			offSettings = rpc.events.on("settingsChanged", (event: any) => {
+				sidebarController.settingsChanged(event?.data?.settings);
+			});
+		} catch {}
+		onCleanup(() => {
+			off?.();
+			offSettings?.();
+		});
+
+		sidebarController.start();
 
 		ctx.ui.slot({
 			append: "sidebar.content",
@@ -111,7 +140,7 @@ export default {
 			render: (input: any) => {
 				const sessionID = String(input?.sessionID ?? "");
 				return (
-					<Show when={view.shown !== false}>
+					<Show when={sidebar()}>
 						<Section
 							ctx={ctx}
 							sessionID={sessionID}
@@ -138,12 +167,7 @@ export default {
 							group: "context-watch",
 							palette: true,
 							slash: { name: "context-watch" },
-							run: () => {
-								// biome-ignore lint/suspicious/noExplicitAny: storage draft type is host-defined
-								void setView((draft: any) => {
-									draft.shown = draft.shown === false;
-								});
-							},
+							run: () => sidebarController.toggle(),
 						},
 					],
 				}));

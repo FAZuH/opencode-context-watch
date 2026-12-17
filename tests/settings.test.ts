@@ -1,0 +1,343 @@
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	readdirSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+	DEFAULT_SETTINGS,
+	readSettings,
+	setSetting,
+	settingsFile,
+	stateHome,
+	validateSetting,
+} from "../src/settings";
+
+let baseDir: string | undefined;
+let stateDir: string | undefined;
+let previousStateHome: string | undefined;
+let previousXdgStateHome: string | undefined;
+
+beforeEach(() => {
+	previousStateHome = process.env.OPENCODE_CONTEXT_WATCH_STATE_HOME;
+	previousXdgStateHome = process.env.XDG_STATE_HOME;
+	baseDir = mkdtempSync(join(tmpdir(), "context-watch-settings-"));
+	stateDir = join(baseDir, "state");
+	process.env.OPENCODE_CONTEXT_WATCH_STATE_HOME = stateDir;
+});
+
+afterEach(() => {
+	if (previousStateHome === undefined) {
+		Reflect.deleteProperty(process.env, "OPENCODE_CONTEXT_WATCH_STATE_HOME");
+	} else {
+		process.env.OPENCODE_CONTEXT_WATCH_STATE_HOME = previousStateHome;
+	}
+	if (previousXdgStateHome === undefined) {
+		Reflect.deleteProperty(process.env, "XDG_STATE_HOME");
+	} else {
+		process.env.XDG_STATE_HOME = previousXdgStateHome;
+	}
+	if (baseDir) rmSync(baseDir, { recursive: true, force: true });
+	baseDir = undefined;
+	stateDir = undefined;
+});
+
+const writeRaw = (content: string) => {
+	mkdirSync(stateHome(), { recursive: true });
+	writeFileSync(settingsFile(), content);
+};
+
+describe("readSettings", () => {
+	test("uses defaults with no file and writes nothing", () => {
+		expect(readSettings(undefined)).toEqual(DEFAULT_SETTINGS);
+		expect(existsSync(stateHome())).toBe(false);
+		expect(existsSync(settingsFile())).toBe(false);
+	});
+
+	test("falls back to ctx.options over defaults with no file", () => {
+		expect(readSettings({ warnPercent: 0.5, verbose: true })).toEqual({
+			...DEFAULT_SETTINGS,
+			warnPercent: 0.5,
+			verbose: true,
+		});
+	});
+
+	test("fills every known key from defaults for a partial file", () => {
+		writeRaw(JSON.stringify({ verbose: true, sidebar: false }));
+		expect(readSettings({ warnPercent: 0.5 })).toEqual({
+			...DEFAULT_SETTINGS,
+			warnPercent: 0.5,
+			verbose: true,
+			sidebar: false,
+		});
+	});
+
+	test("ignores unknown stored keys silently", () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			writeRaw(JSON.stringify({ bogus: 1, warnPercent: 0.6 }));
+			expect(readSettings(undefined)).toEqual({
+				...DEFAULT_SETTINGS,
+				warnPercent: 0.6,
+			});
+			expect(error).not.toHaveBeenCalled();
+		} finally {
+			error.mockRestore();
+		}
+	});
+
+	test("a malformed file logs and falls back to options then defaults", () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			writeRaw("{not json");
+			expect(readSettings({ warnPercent: 0.5 })).toEqual({
+				...DEFAULT_SETTINGS,
+				warnPercent: 0.5,
+			});
+			expect(String(error.mock.calls[0]?.[0])).toContain("[context-watch]");
+			expect(String(error.mock.calls[0]?.[0])).toContain("malformed");
+
+			writeRaw("[]");
+			expect(readSettings(undefined)).toEqual(DEFAULT_SETTINGS);
+			expect(String(error.mock.calls[1]?.[0])).toContain(
+				"root must be an object",
+			);
+		} finally {
+			error.mockRestore();
+		}
+	});
+
+	test("stored values take precedence over options over defaults", () => {
+		writeRaw(
+			JSON.stringify({
+				warnPercent: 0.6,
+				warnTokens: 12_345,
+				sidebar: false,
+			}),
+		);
+		const settings = readSettings({
+			warnPercent: 0.4,
+			warnTokens: 999,
+			verbose: true,
+		});
+		expect(settings.warnPercent).toBe(0.6);
+		expect(settings.warnTokens).toBe(12_345);
+		expect(settings.sidebar).toBe(false);
+		expect(settings.verbose).toBe(true);
+		expect(settings.windowTokens).toBeNull();
+	});
+
+	test("normalizes a percent-style stored warnPercent to a fraction", () => {
+		writeRaw(JSON.stringify({ warnPercent: 77 }));
+		expect(readSettings(undefined).warnPercent).toBe(0.77);
+	});
+
+	test("invalid stored keys log and fall back to the next source", () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			writeRaw(
+				JSON.stringify({
+					warnPercent: "nope",
+					verbose: "yes",
+					sidebar: "no",
+				}),
+			);
+			const settings = readSettings({ warnPercent: 0.5, verbose: true });
+			expect(settings.warnPercent).toBe(0.5);
+			expect(settings.verbose).toBe(true);
+			expect(settings.sidebar).toBe(true);
+			const messages = error.mock.calls.map((call) => String(call[0]));
+			expect(messages.some((m) => m.includes("warnPercent"))).toBe(true);
+			expect(messages.some((m) => m.includes("verbose"))).toBe(true);
+			expect(messages.some((m) => m.includes("sidebar"))).toBe(true);
+
+			writeRaw(JSON.stringify({ warnPercent: "nope" }));
+			expect(readSettings(undefined).warnPercent).toBe(
+				DEFAULT_SETTINGS.warnPercent,
+			);
+		} finally {
+			error.mockRestore();
+		}
+	});
+
+	test("settingsFile follows the override, XDG_STATE_HOME, then home", () => {
+		expect(settingsFile()).toBe(join(stateDir as string, "settings.json"));
+
+		const xdg = mkdtempSync(join(tmpdir(), "context-watch-xdg-"));
+		try {
+			Reflect.deleteProperty(process.env, "OPENCODE_CONTEXT_WATCH_STATE_HOME");
+			process.env.XDG_STATE_HOME = xdg;
+			expect(stateHome()).toBe(join(xdg, "opencode", "context-watch"));
+			expect(settingsFile()).toBe(
+				join(xdg, "opencode", "context-watch", "settings.json"),
+			);
+
+			process.env.OPENCODE_CONTEXT_WATCH_STATE_HOME = "";
+			expect(stateHome()).toBe(join(xdg, "opencode", "context-watch"));
+
+			process.env.XDG_STATE_HOME = "";
+			expect(stateHome()).toBe(
+				join(homedir(), ".local", "state", "opencode", "context-watch"),
+			);
+		} finally {
+			rmSync(xdg, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("validateSetting", () => {
+	test("accepts and canonicalizes boolean and message settings", () => {
+		expect(validateSetting("sidebar", false)).toEqual({
+			ok: true,
+			key: "sidebar",
+			value: false,
+		});
+		expect(validateSetting("verbose", true)).toEqual({
+			ok: true,
+			key: "verbose",
+			value: true,
+		});
+		expect(validateSetting("message", "hello")).toEqual({
+			ok: true,
+			key: "message",
+			value: "hello",
+		});
+	});
+
+	test("rejects strict type mismatches with stable errors", () => {
+		expect(validateSetting("sidebar", "no")).toEqual({
+			ok: false,
+			error: "sidebar must be a boolean",
+		});
+		expect(validateSetting("verbose", 1)).toEqual({
+			ok: false,
+			error: "verbose must be a boolean",
+		});
+		expect(validateSetting("message", "  ")).toEqual({
+			ok: false,
+			error: "message must be a non-empty string",
+		});
+		expect(validateSetting("warnPercent", "0.5")).toEqual({
+			ok: false,
+			error:
+				"warnPercent must be a number greater than 0 and at most 100 or null",
+		});
+		expect(validateSetting("warnTokens", true)).toEqual({
+			ok: false,
+			error: "warnTokens must be a positive number or null",
+		});
+		expect(validateSetting("rearmPercent", null)).toEqual({
+			ok: false,
+			error: "rearmPercent must be a positive number",
+		});
+	});
+
+	test("normalizes numeric settings and allows null only where valid", () => {
+		expect(validateSetting("warnPercent", 77)).toEqual({
+			ok: true,
+			key: "warnPercent",
+			value: 0.77,
+		});
+		expect(validateSetting("warnPercent", null)).toEqual({
+			ok: true,
+			key: "warnPercent",
+			value: null,
+		});
+		expect(validateSetting("warnTokens", null)).toEqual({
+			ok: true,
+			key: "warnTokens",
+			value: null,
+		});
+		expect(validateSetting("windowTokens", null)).toEqual({
+			ok: true,
+			key: "windowTokens",
+			value: null,
+		});
+		expect(validateSetting("windowTokens", 1_000)).toEqual({
+			ok: true,
+			key: "windowTokens",
+			value: 1_000,
+		});
+		expect(validateSetting("rearmPercent", 2)).toEqual({
+			ok: true,
+			key: "rearmPercent",
+			value: 2,
+		});
+		expect(validateSetting("rearmTokens", 100)).toEqual({
+			ok: true,
+			key: "rearmTokens",
+			value: 100,
+		});
+		expect(validateSetting("warnPercent", 0).ok).toBe(false);
+		expect(validateSetting("warnPercent", 101).ok).toBe(false);
+		expect(validateSetting("warnTokens", 0).ok).toBe(false);
+		expect(validateSetting("windowTokens", 0).ok).toBe(false);
+	});
+
+	test("rejects unknown keys", () => {
+		expect(validateSetting("bogus", 1)).toEqual({
+			ok: false,
+			error: 'unknown setting "bogus"',
+		});
+		expect(validateSetting(null, 1)).toEqual({
+			ok: false,
+			error: 'unknown setting "null"',
+		});
+	});
+});
+
+describe("setSetting", () => {
+	test("writes atomically with mode 0600 and canonical values", () => {
+		expect(setSetting("warnPercent", 77)).toEqual({ ok: true });
+		const file = settingsFile();
+		expect(statSync(file).mode & 0o777).toBe(0o600);
+		expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+			warnPercent: 0.77,
+		});
+		expect(readdirSync(stateHome())).toEqual(["settings.json"]);
+	});
+
+	test("preserves other stored values on a single-key edit", () => {
+		expect(setSetting("sidebar", false)).toEqual({ ok: true });
+		expect(setSetting("warnPercent", 0.6)).toEqual({ ok: true });
+		expect(readSettings({ warnPercent: 0.4, verbose: true })).toEqual({
+			...DEFAULT_SETTINGS,
+			sidebar: false,
+			warnPercent: 0.6,
+			verbose: true,
+		});
+		expect(JSON.parse(readFileSync(settingsFile(), "utf8"))).toEqual({
+			sidebar: false,
+			warnPercent: 0.6,
+		});
+	});
+
+	test("returns an error and writes nothing for invalid keys or values", () => {
+		expect(setSetting("bogus", true)).toEqual({
+			ok: false,
+			error: 'unknown setting "bogus"',
+		});
+		expect(setSetting("warnPercent", 200)).toEqual({
+			ok: false,
+			error:
+				"warnPercent must be a number greater than 0 and at most 100 or null",
+		});
+		expect(existsSync(stateHome())).toBe(false);
+
+		expect(setSetting("sidebar", false)).toEqual({ ok: true });
+		const before = readFileSync(settingsFile(), "utf8");
+		expect(setSetting("verbose", "yes")).toEqual({
+			ok: false,
+			error: "verbose must be a boolean",
+		});
+		expect(readFileSync(settingsFile(), "utf8")).toBe(before);
+	});
+});
