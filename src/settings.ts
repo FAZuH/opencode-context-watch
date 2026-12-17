@@ -17,7 +17,13 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { type ContextWatchOptions, DEFAULTS, resolveOptions } from "./config";
+import {
+	COMPACT_MODEL_EXPECTED,
+	type ContextWatchOptions,
+	DEFAULTS,
+	parseCompactModel,
+	resolveOptions,
+} from "./config";
 
 const PREFIX = "[context-watch]";
 
@@ -139,6 +145,7 @@ export function readSettings(optionsRaw: unknown): ContextWatchSettings {
 		rearmTokens: pick("rearmTokens", base.rearmTokens),
 		verbose: pick("verbose", base.verbose),
 		message: pick("message", base.message),
+		compactModel: pick("compactModel", base.compactModel),
 	};
 }
 
@@ -166,6 +173,16 @@ export function validateSetting(
 				return { ok: false, error: "message must be a non-empty string" };
 			}
 			return { ok: true, key: "message", value };
+		case "compactModel": {
+			const parsed = parseCompactModel(value);
+			if (!parsed.ok) {
+				return {
+					ok: false,
+					error: `compactModel must be ${COMPACT_MODEL_EXPECTED}`,
+				};
+			}
+			return { ok: true, key: "compactModel", value: parsed.value };
+		}
 		case "warnPercent": {
 			if (value !== null && typeof value !== "number") {
 				return {

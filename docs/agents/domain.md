@@ -23,7 +23,8 @@ Single-context repo (most repos):
 │   ├── ADR-003-runtime-autodetection.md
 │   ├── ADR-004-v2-only-rewrite.md
 │   ├── ADR-005-self-compact-tool.md
-│   └── ADR-006-compact-continue-prompt.md
+│   ├── ADR-006-compact-continue-prompt.md
+│   └── ADR-007-compact-model-override.md
 └── src/
 ```
 

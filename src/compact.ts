@@ -1,6 +1,15 @@
 /** Session identity comes from the tool context. */
 
-import type { SessionCommands, ToolDefinition, ToolResult } from "./types";
+import type { CompactModel } from "./config";
+import type { ContextWatchSettings } from "./settings";
+import type {
+	ModelRef,
+	SessionCommands,
+	ToolDefinition,
+	ToolResult,
+} from "./types";
+
+const PREFIX = "[context-watch]";
 
 const result = (content: string): ToolResult => ({ content });
 
@@ -11,7 +20,182 @@ const errorTag = (err: unknown): string => {
 	return typeof _tag === "string" ? _tag : typeof name === "string" ? name : "";
 };
 
-export function compactContextTool(session: SessionCommands): ToolDefinition {
+const compactErrorResult = (err: unknown): ToolResult =>
+	result(
+		errorTag(err) === "CompactionConflictError"
+			? "Compaction already pending; retry."
+			: "Compaction failed.",
+	);
+
+const promptErrorResult = (err: unknown): ToolResult =>
+	result(
+		errorTag(err) === "PromptConflictError"
+			? "Prompt already pending; retry."
+			: "Continuation prompt failed.",
+	);
+
+export interface PendingOverride {
+	original: ModelRef;
+	compact: ModelRef;
+}
+
+export interface CompactToolOptions {
+	getSettings?: () => Pick<ContextWatchSettings, "compactModel">;
+	pending?: Map<string, PendingOverride>;
+}
+
+export function sameModelRef(a: ModelRef, b: ModelRef): boolean {
+	return (
+		a.providerID === b.providerID &&
+		a.id === b.id &&
+		(a.variant ?? undefined) === (b.variant ?? undefined)
+	);
+}
+
+export async function sessionModel(
+	session: SessionCommands,
+	sessionID: string,
+): Promise<ModelRef | undefined> {
+	if (typeof session.get !== "function") return undefined;
+	const response = (await session.get({ sessionID })) as
+		| {
+				data?: {
+					model?: { providerID?: unknown; id?: unknown; variant?: unknown };
+				};
+				model?: { providerID?: unknown; id?: unknown; variant?: unknown };
+		  }
+		| undefined;
+	const record = response?.data ?? response;
+	const model = record?.model;
+	if (
+		typeof model?.providerID !== "string" ||
+		!model.providerID ||
+		typeof model?.id !== "string" ||
+		!model.id
+	) {
+		return undefined;
+	}
+	const variant =
+		typeof model.variant === "string" && model.variant.length > 0
+			? model.variant
+			: undefined;
+	return {
+		providerID: model.providerID,
+		id: model.id,
+		...(variant ? { variant } : {}),
+	};
+}
+
+async function restoreModel(
+	session: SessionCommands,
+	sessionID: string,
+	model: ModelRef,
+	label = "compact model restore failed",
+): Promise<boolean> {
+	if (typeof session.switchModel !== "function") {
+		console.error(
+			`${PREFIX} ${label} for ${sessionID}: host has no session.switchModel`,
+		);
+		return false;
+	}
+	try {
+		await session.switchModel({ sessionID, model });
+		return true;
+	} catch (err) {
+		console.error(`${PREFIX} ${label} for ${sessionID}:`, err);
+		return false;
+	}
+}
+
+async function restoreIfStillCompact(
+	session: SessionCommands,
+	sessionID: string,
+	pending: PendingOverride,
+): Promise<boolean> {
+	let shouldRestore = true;
+	if (typeof session.get === "function") {
+		try {
+			const current = await sessionModel(session, sessionID);
+			if (current && !sameModelRef(current, pending.compact)) {
+				shouldRestore = false;
+			}
+		} catch (err) {
+			console.error(
+				`${PREFIX} session model check failed for ${sessionID}; restoring original model:`,
+				err,
+			);
+		}
+	}
+	if (!shouldRestore) return true;
+	return restoreModel(session, sessionID, pending.original);
+}
+
+export async function handleCompactionEnded(
+	session: SessionCommands,
+	sessionID: string,
+	pendingMap: Map<string, PendingOverride>,
+): Promise<void> {
+	const pending = pendingMap.get(sessionID);
+	if (!pending) return;
+	pendingMap.delete(sessionID);
+	const safe = await restoreIfStillCompact(session, sessionID, pending);
+	if (!safe) return;
+	if (typeof session.prompt !== "function") {
+		console.error(
+			`${PREFIX} continuation prompt failed for ${sessionID}: host has no session.prompt`,
+		);
+		return;
+	}
+	try {
+		await session.prompt({
+			sessionID,
+			text: "continue",
+			delivery: "steer",
+		});
+	} catch (err) {
+		console.error(
+			`${PREFIX} continuation prompt failed for ${sessionID}:`,
+			err,
+		);
+	}
+}
+
+export async function handleCompactionFailed(
+	session: SessionCommands,
+	sessionID: string,
+	pendingMap: Map<string, PendingOverride>,
+): Promise<void> {
+	const pending = pendingMap.get(sessionID);
+	if (!pending) return;
+	pendingMap.delete(sessionID);
+	await restoreIfStillCompact(session, sessionID, pending);
+}
+
+export async function restorePendingOnCleanup(
+	session: SessionCommands,
+	pendingMap: Map<string, PendingOverride>,
+): Promise<void> {
+	for (const [sessionID, pending] of pendingMap) {
+		pendingMap.delete(sessionID);
+		await restoreModel(
+			session,
+			sessionID,
+			pending.original,
+			"compact model restore on cleanup failed",
+		);
+	}
+}
+
+export function compactContextTool(
+	session: SessionCommands,
+	options: CompactToolOptions = {},
+): ToolDefinition {
+	const getSettings =
+		options.getSettings ?? (() => ({ compactModel: null as CompactModel }));
+	const pending = options.pending ?? new Map<string, PendingOverride>();
+	const attempting = new Set<string>();
+	let warnedUnsupported = false;
+
 	return {
 		name: "compact_context",
 		description:
@@ -34,31 +218,92 @@ export function compactContextTool(session: SessionCommands): ToolDefinition {
 				);
 			}
 
-			try {
-				await session.compact({ sessionID });
-			} catch (err) {
-				return result(
-					errorTag(err) === "CompactionConflictError"
-						? "Compaction already pending; retry."
-						: "Compaction failed.",
-				);
-			}
+			const compactModel = getSettings().compactModel;
+			const normalFlow = async (): Promise<ToolResult> => {
+				try {
+					await session.compact?.({ sessionID });
+				} catch (err) {
+					return compactErrorResult(err);
+				}
+				try {
+					await session.prompt?.({
+						sessionID,
+						text: "continue",
+						delivery: "steer",
+					});
+				} catch (err) {
+					return promptErrorResult(err);
+				}
+				return result("Compaction requested; continuation queued.");
+			};
 
-			try {
-				await session.prompt({
-					sessionID,
-					text: "continue",
-					delivery: "steer",
-				});
-			} catch (err) {
-				return result(
-					errorTag(err) === "PromptConflictError"
-						? "Prompt already pending; retry."
-						: "Continuation prompt failed.",
-				);
+			if (pending.has(sessionID) || attempting.has(sessionID)) {
+				return result("Compaction already pending; retry.");
 			}
+			if (!compactModel) return normalFlow();
 
-			return result("Compaction requested; continuation queued.");
+			attempting.add(sessionID);
+			try {
+				if (
+					typeof session.switchModel !== "function" ||
+					typeof session.get !== "function"
+				) {
+					if (!warnedUnsupported) {
+						warnedUnsupported = true;
+						console.error(
+							`${PREFIX} compact model override skipped: host lacks session.switchModel/session.get; using default compaction.`,
+						);
+					}
+					return await normalFlow();
+				}
+
+				let original: ModelRef | undefined;
+				try {
+					original = await sessionModel(session, sessionID);
+				} catch (err) {
+					console.error(
+						`${PREFIX} compact model override skipped: could not read session model for ${sessionID}:`,
+						err,
+					);
+					return await normalFlow();
+				}
+				if (!original) {
+					console.error(
+						`${PREFIX} compact model override skipped: session ${sessionID} has no model; using default compaction.`,
+					);
+					return await normalFlow();
+				}
+				if (sameModelRef(original, compactModel)) {
+					return await normalFlow();
+				}
+
+				try {
+					await session.switchModel({
+						sessionID,
+						model: compactModel,
+					});
+				} catch (err) {
+					console.error(
+						`${PREFIX} compact model switch failed for ${sessionID}:`,
+						err,
+					);
+					return result(
+						"Could not switch to the compact model; compaction not started.",
+					);
+				}
+
+				try {
+					await session.compact({ sessionID });
+				} catch (err) {
+					await restoreModel(session, sessionID, original);
+					return compactErrorResult(err);
+				}
+
+				pending.set(sessionID, { original, compact: compactModel });
+				return result("Compaction requested; continuation queued.");
+			} finally {
+				attempting.delete(sessionID);
+			}
 		},
 	};
 }

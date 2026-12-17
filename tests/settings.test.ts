@@ -14,6 +14,7 @@ import { join } from "node:path";
 
 import {
 	DEFAULT_SETTINGS,
+	type SettingValidation,
 	readSettings,
 	setSetting,
 	settingsFile,
@@ -140,6 +141,47 @@ describe("readSettings", () => {
 		expect(readSettings(undefined).warnPercent).toBe(0.77);
 	});
 
+	test("compactModel layers stored over options over the null default", () => {
+		const optionModel = { providerID: "acme", id: "option" };
+		const storedModel = { providerID: "acme", id: "stored", variant: "high" };
+		expect(readSettings(undefined).compactModel).toBeNull();
+		expect(readSettings({ compactModel: optionModel }).compactModel).toEqual(
+			optionModel,
+		);
+		writeRaw(JSON.stringify({ compactModel: storedModel }));
+		expect(readSettings({ compactModel: optionModel }).compactModel).toEqual(
+			storedModel,
+		);
+	});
+
+	test("stored compactModel null clears an options override", () => {
+		writeRaw(JSON.stringify({ compactModel: null }));
+		expect(
+			readSettings({
+				compactModel: { providerID: "acme", id: "option" },
+			}).compactModel,
+		).toBeNull();
+	});
+
+	test("an invalid stored compactModel logs and falls back to options", () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			writeRaw(JSON.stringify({ compactModel: { providerID: "acme" } }));
+			expect(
+				readSettings({
+					compactModel: { providerID: "acme", id: "option" },
+				}).compactModel,
+			).toEqual({ providerID: "acme", id: "option" });
+			expect(
+				error.mock.calls
+					.map((call) => String(call[0]))
+					.some((m) => m.includes("compactModel")),
+			).toBe(true);
+		} finally {
+			error.mockRestore();
+		}
+	});
+
 	test("invalid stored keys log and fall back to the next source", () => {
 		const error = spyOn(console, "error").mockImplementation(() => {});
 		try {
@@ -210,6 +252,68 @@ describe("validateSetting", () => {
 			key: "message",
 			value: "hello",
 		});
+	});
+
+	test("accepts and canonicalizes compactModel refs and null", () => {
+		expect(validateSetting("compactModel", null)).toEqual({
+			ok: true,
+			key: "compactModel",
+			value: null,
+		});
+		expect(
+			validateSetting("compactModel", { providerID: "acme", id: "tiny" }),
+		).toEqual({
+			ok: true,
+			key: "compactModel",
+			value: { providerID: "acme", id: "tiny" },
+		});
+		expect(
+			validateSetting("compactModel", {
+				providerID: "acme",
+				id: "tiny",
+				variant: "low",
+			}),
+		).toEqual({
+			ok: true,
+			key: "compactModel",
+			value: { providerID: "acme", id: "tiny", variant: "low" },
+		});
+		expect(
+			validateSetting("compactModel", {
+				providerID: " acme ",
+				id: " tiny ",
+				variant: " low ",
+			}),
+		).toEqual({
+			ok: true,
+			key: "compactModel",
+			value: { providerID: "acme", id: "tiny", variant: "low" },
+		});
+	});
+
+	test("compactModel rejects malformed refs with a stable error", () => {
+		const expected: SettingValidation = {
+			ok: false,
+			error:
+				"compactModel must be a model ref with non-empty providerID and id and optional non-empty variant, or null",
+		};
+		const invalid = [
+			undefined,
+			"acme/tiny",
+			[],
+			[{ providerID: "acme", id: "tiny" }],
+			{},
+			{ providerID: "acme" },
+			{ id: "tiny" },
+			{ providerID: "", id: "tiny" },
+			{ providerID: "acme", id: " " },
+			{ providerID: "acme", id: "tiny", variant: "" },
+			{ providerID: "acme", id: "tiny", variant: 1 },
+			{ providerID: "acme", id: "tiny", extra: true },
+		];
+		for (const value of invalid) {
+			expect(validateSetting("compactModel", value)).toEqual(expected);
+		}
 	});
 
 	test("rejects strict type mismatches with stable errors", () => {
@@ -305,6 +409,40 @@ describe("setSetting", () => {
 		expect(readdirSync(stateHome())).toEqual(["settings.json"]);
 	});
 
+	test("writes and clears compactModel while preserving other keys", () => {
+		expect(
+			setSetting("compactModel", {
+				providerID: "acme",
+				id: "tiny",
+				variant: "low",
+			}),
+		).toEqual({ ok: true });
+		expect(JSON.parse(readFileSync(settingsFile(), "utf8"))).toEqual({
+			compactModel: { providerID: "acme", id: "tiny", variant: "low" },
+		});
+		expect(readSettings(undefined).compactModel).toEqual({
+			providerID: "acme",
+			id: "tiny",
+			variant: "low",
+		});
+
+		expect(setSetting("compactModel", null)).toEqual({ ok: true });
+		expect(JSON.parse(readFileSync(settingsFile(), "utf8"))).toEqual({
+			compactModel: null,
+		});
+
+		expect(setSetting("sidebar", false)).toEqual({ ok: true });
+		expect(
+			setSetting("compactModel", { providerID: "acme", id: "fast" }),
+		).toEqual({
+			ok: true,
+		});
+		expect(JSON.parse(readFileSync(settingsFile(), "utf8"))).toEqual({
+			compactModel: { providerID: "acme", id: "fast" },
+			sidebar: false,
+		});
+	});
+
 	test("preserves other stored values on a single-key edit", () => {
 		expect(setSetting("sidebar", false)).toEqual({ ok: true });
 		expect(setSetting("warnPercent", 0.6)).toEqual({ ok: true });
@@ -329,6 +467,11 @@ describe("setSetting", () => {
 			ok: false,
 			error:
 				"warnPercent must be a number greater than 0 and at most 100 or null",
+		});
+		expect(setSetting("compactModel", { providerID: "acme" })).toEqual({
+			ok: false,
+			error:
+				"compactModel must be a model ref with non-empty providerID and id and optional non-empty variant, or null",
 		});
 		expect(existsSync(stateHome())).toBe(false);
 

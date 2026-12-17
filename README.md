@@ -22,8 +22,9 @@
 > there is no V1 support and no fallback path. See
 > [ADR-004](docs/decisions/ADR-004-v2-only-rewrite.md) for the V2-only statement;
 > the compaction tool API is verified on OpenCode 2.3.0 and defined by
-> [ADR-005](docs/decisions/ADR-005-self-compact-tool.md) and
-> [ADR-006](docs/decisions/ADR-006-compact-continue-prompt.md).
+> [ADR-005](docs/decisions/ADR-005-self-compact-tool.md),
+> [ADR-006](docs/decisions/ADR-006-compact-continue-prompt.md), and
+> [ADR-007](docs/decisions/ADR-007-compact-model-override.md).
 
 ## Installation
 
@@ -101,6 +102,7 @@ writes it atomically through a sibling temp file and rename, mode `0600`.
 | `verbose` | `false` | Log every context warning to the service log |
 | `message` | — | Template with the placeholders `{usage}`, `{percent}`, `{tokens}`, `{window}`; the default tells the agent to call `compact_context` |
 | `sidebar` | `true` | Show the TUI sidebar section |
+| `compactModel` | `null` | Model ref `{ providerID, id, variant? }` to use for manual `compact_context` compaction, or `null` for no override; stored as an object or `null` |
 
 Either band can fire first, and either can be disabled with `null`. The percent
 band needs a known window; without one only the token band applies and `{usage}`
@@ -130,6 +132,18 @@ log or a terminal run.
   The tool takes no input; it reads the calling session from the tool context,
   admits a compaction with `session.compact`, then posts `continue` as a steer
   prompt with `session.prompt`. Conflicts return a short failure result.
+- With a `compactModel` set, the tool reads the session's current model, switches
+  to the compact model with `session.switchModel` before admitting the
+  compaction, and remembers the original model as a pending override. On
+  `session.compaction.ended` it restores the original model (unless the user
+  already switched it again), then posts the same `continue` steer prompt; on
+  `session.compaction.failed` it restores the original model without continuing.
+  A failed or conflicting admission restores the original model immediately
+  before returning the existing error result. A host without `switchModel` or
+  `get`, or a session whose model cannot be read, keeps the no-override flow.
+  `compactModel: null` (the default) makes no model-switch calls. A pending
+  override still blocks a second `compact_context` call after the setting is
+  cleared to `null`.
 - It listens for `session.compaction.started`, `session.compaction.ended`, and
   `session.compaction.failed`. Warnings are suppressed while compaction runs,
   and the pre-compaction sample and rearm state are dropped when it ends or
@@ -148,7 +162,7 @@ log or a terminal run.
 - `rearmPercent` and `rearmTokens` only limit how often the service log repeats
   the warning, never the warning itself.
 
-Two limits worth knowing:
+Three limits worth knowing:
 
 - The first one or two model requests of a session cannot warn. OpenCode
   publishes a step's token usage after the next request has already been
@@ -160,6 +174,10 @@ Two limits worth knowing:
 - OpenCode performs the compaction; the plugin only admits it. The `continue`
   prompt is a durable steer message after the checkpoint, unlike the transient
   warning.
+- `compactModel` overrides only the manual `compact_context` flow. Host
+  threshold auto-compaction resolves its model before the
+  `session.compaction.started` event and cannot be switched reliably
+  plugin-only, so auto-compaction keeps the session's normal model.
 
 ## Docs
 

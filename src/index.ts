@@ -1,4 +1,10 @@
-import { compactContextTool } from "./compact";
+import {
+	type PendingOverride,
+	compactContextTool,
+	handleCompactionEnded,
+	handleCompactionFailed,
+	restorePendingOnCleanup,
+} from "./compact";
 import { resolveOptions } from "./config";
 import {
 	type LastWarned,
@@ -73,6 +79,7 @@ export default {
 		const lastWarned = new Map<string, LastWarned>();
 		const lastWindow = new Map<string, number>();
 		const compacting = new Set<string>();
+		const pendingOverrides = new Map<string, PendingOverride>();
 
 		const statusOf = async (sessionID: string) => {
 			const settings = readSettings(ctx.options);
@@ -190,6 +197,19 @@ export default {
 							compacting.delete(sessionID);
 							usage.delete(sessionID);
 							lastWarned.delete(sessionID);
+							if (event.type === "session.compaction.ended") {
+								await handleCompactionEnded(
+									ctx.session,
+									sessionID,
+									pendingOverrides,
+								);
+							} else {
+								await handleCompactionFailed(
+									ctx.session,
+									sessionID,
+									pendingOverrides,
+								);
+							}
 							await publish(sessionID);
 						}
 						continue;
@@ -200,6 +220,7 @@ export default {
 							lastWarned.delete(sessionID);
 							lastWindow.delete(sessionID);
 							compacting.delete(sessionID);
+							pendingOverrides.delete(sessionID);
 						}
 						continue;
 					}
@@ -222,7 +243,12 @@ export default {
 		if (typeof ctx.tool?.transform === "function") {
 			try {
 				toolRegistration = await ctx.tool.transform((editor) => {
-					editor.add(compactContextTool(ctx.session));
+					editor.add(
+						compactContextTool(ctx.session, {
+							getSettings: () => readSettings(ctx.options),
+							pending: pendingOverrides,
+						}),
+					);
 				});
 			} catch (err) {
 				// The warning must still work on hosts that cannot register tools.
@@ -274,10 +300,11 @@ export default {
 				throw err;
 			});
 
-		return () => {
+		return async () => {
 			cancel.abort();
 			toolRegistration?.dispose();
 			registration.dispose();
+			await restorePendingOnCleanup(ctx.session, pendingOverrides);
 		};
 	},
 };
