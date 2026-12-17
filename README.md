@@ -42,7 +42,8 @@ plugin, so this one edit is the whole install:
 ```
 
 `package` takes the published package name, or a path to a clone or symlink of
-this repository while you develop it. Restart opencode after editing
+this repository while you develop it. `options` seeds the defaults; runtime
+edits live in the settings file below. Restart opencode after editing
 `opencode.json`. Nothing loads on OpenCode 1.x.
 
 ## Usage
@@ -59,8 +60,9 @@ the conversation:
 
 The agent reads that as part of the conversation, saves any required notes, then
 calls the plugin's `compact_context` tool. The tool compacts that session and
-posts the message as a steer prompt after the summary. Set `options` to taste,
-then restart opencode.
+posts the message as a steer prompt after the summary. Set `options` in
+`opencode.json` (restart opencode after editing it), or edit the settings file
+for live changes.
 
 ### Sidebar
 
@@ -70,26 +72,42 @@ whether a compaction is running. The title turns yellow over the band. It reads
 its own `context-watch.status` RPC and follows the plugin's `changed` event, so
 it needs no other plugin installed.
 
-`/context-watch` toggles the section.
+`/context-watch` toggles the section. Visibility is the server-owned `sidebar`
+setting (default `true`), stored in the settings file, so every client sees the
+same state. The TUI reads it with `getSettings` and follows the
+`settingsChanged` event. On first run it migrates the legacy host TUI storage
+key `context-watch-view-v1` once, preserving a hidden sidebar and never
+overriding a later toggle.
 
 ## Options
 
-| Option | Default | Description |
-|--------|---------|-------------|
-| `warnPercent` | `0.77` | 0..1, or percent (e.g. `77`) if > 1. Warn when usage reaches this fraction of the model window. `null` disables this band |
+Settings come from the settings file, then `options` in `opencode.json`, then
+defaults. The file is `settings.json` under
+`$OPENCODE_CONTEXT_WATCH_STATE_HOME` when that variable is non-empty,
+otherwise `${XDG_STATE_HOME:-~/.local/state}/opencode/context-watch`. It is
+read fresh on every context/status call, so file edits take effect without an
+opencode restart. Reading never creates the file; the first `setSetting` edit
+writes it atomically through a sibling temp file and rename, mode `0600`.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `warnPercent` | `0.77` | 0..1, or percent (e.g. `77`) if > 1. Warn when usage reaches this fraction of the model window. `null` disables this band. Stored normalized as a fraction |
 | `warnTokens` | `150000` | Warn when the session reaches this many tokens. `null` disables this band |
-| `windowTokens` | — | Override the model's context window |
+| `windowTokens` | — | Override the model's context window, or `null` |
 | `rearmPercent` | `5` | Log again after this many percentage-point rise |
 | `rearmTokens` | `5000` | Log again after this many more tokens |
 | `verbose` | `false` | Log every context warning to the service log |
 | `message` | — | Template with the placeholders `{usage}`, `{percent}`, `{tokens}`, `{window}`; the default tells the agent to call `compact_context` |
+| `sidebar` | `true` | Show the TUI sidebar section |
 
 Either band can fire first, and either can be disabled with `null`. The percent
 band needs a known window; without one only the token band applies and `{usage}`
 renders the token count alone. `{percent}` and `{window}` still render as `0` and
 `unknown` when the window is unavailable.
 
-A bad value falls back to its default and the other options still apply. The
+A bad value falls back to the next source (stored value to `options`, then the
+default) and the other keys still apply. A malformed settings file logs
+`[context-watch]` and falls back; unknown keys in the file are ignored. Each
 problem is written to the OpenCode service log as
 `[context-watch] <key>: <what is wrong>`. Headless `opencode2 run --print-logs`
 does not print plugin console output, so those lines only show up in a service
@@ -116,12 +134,14 @@ log or a terminal run.
   fails, so the first post-compaction request waits for a fresh sample.
 - It drops the per-session sample, rearm state, and compacting mark on
   `session.deleted`.
-- It registers a read-only `context-watch` RPC when the host has
-  `ctx.rpc.register`: `status({ sessionID })` returns the sample, the model
-  window, the active bands, and the compacting flag, and `changed` fires on
-  every completed step and compaction transition. The window comes from the
-  session's model record when the instance answering never ran the context
-  hook. The report plugin's sidebar reads it; hosts without RPC registration
+- It registers a `context-watch` RPC when the host has `ctx.rpc.register`:
+  `status({ sessionID })` returns the sample, the model window, the active
+  bands, and the compacting flag, and `changed` fires on every completed step
+  and compaction transition. `getSettings` returns the flat effective settings
+  object; `setSetting({ key, value })` validates and persists one key and
+  emits `settingsChanged` with a `{ settings }` snapshot. The window comes from
+  the session's model record when the instance answering never ran the context
+  hook. The report plugin's sidebar reads these; hosts without RPC registration
   keep the warning path unchanged.
 - `rearmPercent` and `rearmTokens` only limit how often the service log repeats
   the warning, never the warning itself.

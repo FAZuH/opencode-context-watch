@@ -9,6 +9,11 @@ import {
 	warningMessage,
 } from "./context";
 import { Contract } from "./rpc";
+import {
+	type ContextWatchSettings,
+	readSettings,
+	setSetting as writeSetting,
+} from "./settings";
 import { contextStatus } from "./status";
 import type {
 	PluginContext,
@@ -38,7 +43,7 @@ export default {
 	id: "opencode-context-watch",
 
 	async setup(ctx: PluginContext) {
-		const { options, problems } = resolveOptions(ctx.options);
+		const { problems } = resolveOptions(ctx.options);
 		for (const problem of problems) {
 			console.error(`${PREFIX} ${problem.key}: ${problem.message}`);
 		}
@@ -70,12 +75,13 @@ export default {
 		const compacting = new Set<string>();
 
 		const statusOf = async (sessionID: string) => {
-			const window = await windowOf(sessionID);
+			const settings = readSettings(ctx.options);
+			const window = await windowOf(sessionID, settings);
 			return contextStatus(
 				sessionID,
 				usage.get(sessionID),
 				window,
-				options,
+				settings,
 				compacting.has(sessionID),
 			);
 		};
@@ -85,15 +91,18 @@ export default {
 		 * service can answer the RPC from another project instance, so fall
 		 * back to the session's own model record.
 		 */
-		const windowOf = async (sessionID: string) => {
+		const windowOf = async (
+			sessionID: string,
+			settings: ContextWatchSettings,
+		) => {
+			if (
+				typeof settings.windowTokens === "number" &&
+				settings.windowTokens > 0
+			) {
+				return settings.windowTokens;
+			}
 			const remembered = lastWindow.get(sessionID);
 			if (remembered !== undefined) return remembered;
-			if (
-				typeof options.windowTokens === "number" &&
-				options.windowTokens > 0
-			) {
-				return options.windowTokens;
-			}
 			if (typeof ctx.session.get !== "function") return undefined;
 			try {
 				const result = (await ctx.session.get({ sessionID })) as
@@ -122,6 +131,21 @@ export default {
 						);
 						if (!sessionID) return { ok: false };
 						return { ok: true, status: await statusOf(sessionID) };
+					},
+					getSettings: async () => readSettings(ctx.options),
+					setSetting: async (input: unknown) => {
+						const raw = input as { key?: unknown; value?: unknown } | undefined;
+						const result = writeSetting(raw?.key, raw?.value);
+						if (result.ok && rpc) {
+							try {
+								await rpc.events.emit("settingsChanged", {
+									settings: readSettings(ctx.options),
+								});
+							} catch (err) {
+								console.error(`${PREFIX} settings event failed:`, err);
+							}
+						}
+						return result;
 					},
 				});
 			} catch (err) {
@@ -209,16 +233,18 @@ export default {
 		const registration = await ctx.session
 			.hook("context", (event) => {
 				if (compacting.has(event.sessionID)) return;
-				const window =
-					options.windowTokens ??
-					windows.get(windowKey(event.model.providerID, event.model.id));
-				if (window !== undefined && window > 0) {
-					lastWindow.set(event.sessionID, window);
+				const settings = readSettings(ctx.options);
+				const modelWindow = windows.get(
+					windowKey(event.model.providerID, event.model.id),
+				);
+				const window = settings.windowTokens ?? modelWindow;
+				if (modelWindow !== undefined && modelWindow > 0) {
+					lastWindow.set(event.sessionID, modelWindow);
 				}
 				const tokens = usageTotal(usage.get(event.sessionID));
 				if (tokens === undefined) return;
 				const result = assess(
-					options,
+					settings,
 					tokens,
 					window,
 					lastWarned.get(event.sessionID),
@@ -226,7 +252,7 @@ export default {
 				if (!result.shouldInject) return;
 				if (result.shouldNotify) {
 					lastWarned.set(event.sessionID, result.next);
-					if (options.verbose) {
+					if (settings.verbose) {
 						console.log(
 							`${PREFIX} ${event.sessionID} at ${usagePhrase(result.pct, tokens, window)}`,
 						);
@@ -236,7 +262,7 @@ export default {
 				// it: every above-threshold request needs its own copy.
 				event.messages.push(
 					warningMessage(
-						renderMessage(options.message, result.pct, tokens, window),
+						renderMessage(settings.message, result.pct, tokens, window),
 					),
 				);
 			})

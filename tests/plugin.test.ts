@@ -1,5 +1,15 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import plugin from "../src/index";
+import {
+	DEFAULT_SETTINGS,
+	type readSettings,
+	settingsFile,
+	setSetting as writeSetting,
+} from "../src/settings";
 import type {
 	ContextEvent,
 	ContextMessage,
@@ -14,6 +24,25 @@ const MODELS: ModelInfo[] = [
 	{ id: "big", providerID: "acme", limit: { context: 100_000 } },
 	{ id: "tiny", providerID: "acme" },
 ];
+
+let stateDir: string | undefined;
+let previousStateHome: string | undefined;
+
+beforeEach(() => {
+	stateDir = mkdtempSync(join(tmpdir(), "context-watch-plugin-"));
+	previousStateHome = process.env.OPENCODE_CONTEXT_WATCH_STATE_HOME;
+	process.env.OPENCODE_CONTEXT_WATCH_STATE_HOME = stateDir;
+});
+
+afterEach(() => {
+	if (previousStateHome === undefined) {
+		Reflect.deleteProperty(process.env, "OPENCODE_CONTEXT_WATCH_STATE_HOME");
+	} else {
+		process.env.OPENCODE_CONTEXT_WATCH_STATE_HOME = previousStateHome;
+	}
+	if (stateDir) rmSync(stateDir, { recursive: true, force: true });
+	stateDir = undefined;
+});
 
 const stepEnded = (sessionID: string, tokens: StepTokens): PluginEvent => ({
 	type: "session.step.ended",
@@ -55,9 +84,18 @@ interface StatusResult {
 	};
 }
 
-interface ChangedEvent {
-	sessionID: string;
-	status: { tokens?: number };
+interface EmittedEvent {
+	type: string;
+	data: {
+		sessionID?: string;
+		status?: { tokens?: number };
+		settings?: Record<string, unknown>;
+	};
+}
+
+interface SettingsResult {
+	ok: boolean;
+	error?: string;
 }
 
 function fakeContext(fix: Fix = {}) {
@@ -67,7 +105,9 @@ function fakeContext(fix: Fix = {}) {
 	let hooks: ((event: ContextEvent) => void)[] = [];
 	let disposals = 0;
 	let statusHandler: ((input: unknown) => Promise<unknown>) | undefined;
-	const emits: { type: string; data: ChangedEvent }[] = [];
+	let getSettingsHandler: ((input: unknown) => Promise<unknown>) | undefined;
+	let setSettingHandler: ((input: unknown) => Promise<unknown>) | undefined;
+	const emits: EmittedEvent[] = [];
 	let toolDefinition: ToolDefinition | undefined;
 	let toolDisposals = 0;
 	const calls: {
@@ -89,10 +129,12 @@ function fakeContext(fix: Fix = {}) {
 					rpc: {
 						register: async (_contract, handlers) => {
 							statusHandler = handlers.status;
+							getSettingsHandler = handlers.getSettings;
+							setSettingHandler = handlers.setSetting;
 							return {
 								events: {
 									emit: async (type: string, data: unknown) => {
-										emits.push({ type, data: data as ChangedEvent });
+										emits.push({ type, data: data as EmittedEvent["data"] });
 									},
 								},
 							};
@@ -186,6 +228,14 @@ function fakeContext(fix: Fix = {}) {
 		status: async (sessionID: string): Promise<StatusResult> => {
 			if (!statusHandler) throw new Error("no status handler registered");
 			return (await statusHandler({ sessionID })) as StatusResult;
+		},
+		getSettings: async (): Promise<ReturnType<typeof readSettings>> => {
+			if (!getSettingsHandler) throw new Error("no getSettings handler");
+			return (await getSettingsHandler({})) as ReturnType<typeof readSettings>;
+		},
+		setSetting: async (input: unknown): Promise<SettingsResult> => {
+			if (!setSettingHandler) throw new Error("no setSetting handler");
+			return (await setSettingHandler(input)) as SettingsResult;
 		},
 		emits: () => emits,
 		disposals: () => disposals,
@@ -421,19 +471,24 @@ describe("plugin setup", () => {
 		}
 	});
 
-	test("config problems are logged and the good keys still apply", async () => {
+	test("config problems are logged once and the good keys still apply", async () => {
 		const error = spyOn(console, "error").mockImplementation(() => {});
 		try {
 			const fake = await start({
 				options: { warnPercent: "nope", warnTokens: 1_000, bogus: 1 },
 				models: MODELS,
+				rpc: true,
 			});
 			expect(error.mock.calls.map((call) => String(call[0]))).toEqual([
 				'[context-watch] bogus: unknown option "bogus" (ignored)',
 				'[context-watch] warnPercent: must be a number greater than 0 and at most 100 or null (got "nope")',
 			]);
+			expect(error.mock.calls.length).toBe(2);
 			await fake.emit(stepEnded("s1", { input: 1_500 }));
 			expect(await fake.request({ sessionID: "s1" })).toHaveLength(1);
+			await fake.status("s1");
+			await fake.getSettings();
+			expect(error.mock.calls.length).toBe(2);
 		} finally {
 			error.mockRestore();
 		}
@@ -553,7 +608,7 @@ describe("status RPC", () => {
 		await fake.emit(stepEnded("s1", { input: 90_000 }));
 		expect(fake.emits()).toHaveLength(1);
 		expect(fake.emits()[0]?.type).toBe("changed");
-		expect(fake.emits()[0]?.data.status.tokens).toBe(90_000);
+		expect(fake.emits()[0]?.data.status?.tokens).toBe(90_000);
 	});
 
 	test("compaction marks the status and clears the sample at the end", async () => {
@@ -584,6 +639,128 @@ describe("status RPC", () => {
 	test("a missing session id is not a status", async () => {
 		const fake = await start({ options: OPTIONS, models: MODELS, rpc: true });
 		expect(await fake.status("")).toEqual({ ok: false });
+	});
+});
+
+describe("settings RPC and live settings", () => {
+	const OPTIONS = {
+		warnPercent: 0.5,
+		warnTokens: 10_000_000,
+	};
+
+	test("stored settings override ctx.options and reload without a restart", async () => {
+		const fake = await start({ options: OPTIONS, models: MODELS });
+		await fake.emit(stepEnded("s1", { input: 90_000 }));
+		expect(await fake.request({ sessionID: "s1" })).toHaveLength(1);
+		expect(existsSync(settingsFile())).toBe(false);
+
+		expect(writeSetting("warnPercent", 0.95)).toEqual({ ok: true });
+		expect(await fake.request({ sessionID: "s1" })).toEqual([]);
+
+		expect(writeSetting("warnPercent", 0.2)).toEqual({ ok: true });
+		expect(await fake.request({ sessionID: "s1" })).toHaveLength(1);
+	});
+
+	test("stored settings are read before the first edit without a restart", async () => {
+		writeSetting("warnPercent", 0.95);
+		const fake = await start({ options: OPTIONS, models: MODELS });
+		await fake.emit(stepEnded("s1", { input: 90_000 }));
+		expect(await fake.request({ sessionID: "s1" })).toEqual([]);
+	});
+
+	test("status reads settings fresh on every call", async () => {
+		const fake = await start({ options: OPTIONS, models: MODELS, rpc: true });
+		expect((await fake.status("s1")).status?.warnPercent).toBe(0.5);
+		writeSetting("warnPercent", 0.6);
+		expect((await fake.status("s1")).status?.warnPercent).toBe(0.6);
+	});
+
+	test("clearing windowTokens falls back to the model window in status", async () => {
+		const fake = await start({
+			options: { warnPercent: 0.8, windowTokens: 1_000_000 },
+			models: MODELS,
+			rpc: true,
+		});
+		await fake.emit(stepEnded("s1", { input: 90_000 }));
+		await fake.request({ sessionID: "s1" });
+		const before = await fake.status("s1");
+		expect(before.status?.window).toBe(1_000_000);
+		expect(before.status?.percent).toBe(9);
+		expect(before.status?.over).toBe(false);
+
+		expect(writeSetting("windowTokens", null)).toEqual({ ok: true });
+		const after = await fake.status("s1");
+		expect(after.status?.window).toBe(100_000);
+		expect(after.status?.percent).toBe(90);
+		expect(after.status?.over).toBe(true);
+	});
+
+	test("getSettings returns the flat effective settings object", async () => {
+		writeSetting("sidebar", false);
+		writeSetting("verbose", true);
+		const fake = await start({
+			options: { warnPercent: 77, warnTokens: 250 },
+			models: MODELS,
+			rpc: true,
+		});
+		expect(await fake.getSettings()).toEqual({
+			...DEFAULT_SETTINGS,
+			warnPercent: 0.77,
+			warnTokens: 250,
+			sidebar: false,
+			verbose: true,
+		});
+	});
+
+	test("setSetting persists, changes getSettings, and emits settingsChanged", async () => {
+		const fake = await start({ models: MODELS, rpc: true });
+		expect(await fake.getSettings()).toEqual(DEFAULT_SETTINGS);
+
+		expect(await fake.setSetting({ key: "sidebar", value: false })).toEqual({
+			ok: true,
+		});
+		expect((await fake.getSettings()).sidebar).toBe(false);
+		expect(existsSync(settingsFile())).toBe(true);
+		expect(fake.emits()).toEqual([
+			{
+				type: "settingsChanged",
+				data: { settings: { ...DEFAULT_SETTINGS, sidebar: false } },
+			},
+		]);
+	});
+
+	test("setSetting preserves other stored settings", async () => {
+		writeSetting("sidebar", false);
+		const fake = await start({ models: MODELS, rpc: true });
+		expect(await fake.setSetting({ key: "warnPercent", value: 77 })).toEqual({
+			ok: true,
+		});
+		const settings = await fake.getSettings();
+		expect(settings.sidebar).toBe(false);
+		expect(settings.warnPercent).toBe(0.77);
+	});
+
+	test("setSetting rejects invalid keys and values without writing or emitting", async () => {
+		const fake = await start({ models: MODELS, rpc: true });
+		expect(await fake.setSetting({ key: "bogus", value: true })).toEqual({
+			ok: false,
+			error: 'unknown setting "bogus"',
+		});
+		expect(await fake.setSetting({ key: "verbose", value: "yes" })).toEqual({
+			ok: false,
+			error: "verbose must be a boolean",
+		});
+		expect(await fake.setSetting({ key: "warnPercent", value: 200 })).toEqual({
+			ok: false,
+			error:
+				"warnPercent must be a number greater than 0 and at most 100 or null",
+		});
+		expect(await fake.setSetting({ key: "message", value: "  " })).toEqual({
+			ok: false,
+			error: "message must be a non-empty string",
+		});
+		expect(existsSync(settingsFile())).toBe(false);
+		expect(fake.emits()).toEqual([]);
 	});
 });
 

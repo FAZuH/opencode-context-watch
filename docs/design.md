@@ -22,7 +22,7 @@ were probed on 2.3.0 (2026-11-20; see
 | `ctx.event.subscribe({ signal })` | async iterable of `{ type, data }`; `session.step.ended` data has `sessionID` and `tokens` | the usage cache |
 | `session.compaction.started/ended/failed` | event stream entries carrying `data.sessionID` | suppress warnings and reset the pre-compaction sample |
 | `session.deleted` | event stream entry carrying `data.sessionID` | prune per-session state |
-| `ctx.rpc.register(contract, handlers)` | resolves `{ events: { emit(type, data) } }`; optional on hosts without RPC | the sidebar's `status` method and `changed` event |
+| `ctx.rpc.register(contract, handlers)` | resolves `{ events: { emit(type, data) } }`; optional on hosts without RPC | the sidebar's `status`, `getSettings`, and `setSetting` methods; `changed` and `settingsChanged` events |
 | `await ctx.tool.transform(cb)` | resolves `{ dispose() }`; `cb(editor)` is synchronous and `editor.add(definition)` registers a tool | the `compact_context` tool |
 | tool `execute(input, context)` | `context.sessionID` is the calling session; returns `{ content: string }` | session resolution and the result |
 | `await ctx.session.compact({ sessionID })` | admits a compaction and wakes the runner; rejects with `CompactionConflictError` | start the compaction |
@@ -40,14 +40,17 @@ the plugin, and the tool reports a short failure result when called.
 ## Architecture
 
 ```
-setup ──► resolveOptions(ctx.options)          → options + problems
+setup ──► resolveOptions(ctx.options)          → log option problems once
       ──► ctx.model.list().data                 → "providerID/modelID" → context window
       ──► ctx.event.subscribe({ signal })       → sessionID → last step usage
-      ──► ctx.session.hook("context", cb)       → assess → append warning
+      ──► ctx.session.hook("context", cb)       → readSettings(ctx.options) → assess → append warning
       ──► ctx.tool.transform(cb)               → compact_context tool
-      ──► ctx.rpc.register(contract, handlers)  → status(sessionID) + changed event
+      ──► ctx.rpc.register(contract, handlers)  → status / getSettings / setSetting + events
       └─► returns cleanup: abort stream, dispose both registrations
 ```
+
+`readSettings(ctx.options)` runs fresh on each hook and RPC call, so stored
+settings apply without a restart; the model-window map is built once at setup.
 
 ```
 model request ──► session.step.ended ──► usage cache (per session)
@@ -137,7 +140,7 @@ context that no longer exists, so the first post-compaction request waits for a
 fresh `session.step.ended`. `session.deleted` drops the same entries plus the
 compacting mark.
 
-## Sidebar status RPC
+## Sidebar status and settings RPC
 
 The plugin registers `src/rpc.ts` when `ctx.rpc.register` exists. `status({
 sessionID })` returns `{ ok, status }`, where `status` carries the sample
@@ -150,16 +153,49 @@ call, `status` falls back to the session's own model record from
 `ctx.session.get({ sessionID })`. Registration failure is logged and ignored:
 the warning path must work on a host with no RPC.
 
+`getSettings()` returns the flat effective settings object (`sidebar`,
+`warnPercent`, `warnTokens`, `windowTokens`, `rearmPercent`, `rearmTokens`,
+`verbose`, `message`). `setSetting({ key, value })` validates one key, writes
+it atomically to the settings file, returns `{ ok, error? }`, and on success
+emits `settingsChanged` with `{ settings }` before returning. Invalid keys and
+values return an error without writing. The existing `status` method and
+`changed` event schemas are unchanged.
+
 The report plugin's TUI sidebar consumes this contract. It keeps its own copy
-of the schema, subscribes to `changed`, asks for `status` on session switch,
-and polls the same call every 5 seconds as a fallback for a missed event; a
-missing plugin or method leaves its Context Watch section hidden.
+of the schema, subscribes to `changed` and `settingsChanged`, asks for
+`status` on session switch, and polls `status` every 5 seconds as a fallback
+for a missed event; a missing plugin or method leaves its Context Watch section
+hidden. Sidebar visibility is the server-owned `sidebar` setting (default
+`true`). On first run the TUI migrates the legacy host storage key
+`context-watch-view-v1` once: a legacy `shown: false` writes server
+`sidebar: false` and marks the legacy entry consumed (`shown: true`), so a
+hidden sidebar is kept and a later page toggle is never overridden. A missing
+value leaves the default shown. `/context-watch` toggles the server setting
+through `setSetting` instead of writing only host storage, and also marks the
+legacy entry consumed (`shown: true`) so it cannot reapply.
 
 ## Configuration
 
-`ctx.options` only, resolved once in `setup` by the pure
-`resolveOptions(raw)` in `src/config.ts`. There is no config file, no env
-override, and no watcher; a config change needs an opencode restart.
+Settings layer in precedence order: stored settings file value, then
+`ctx.options`, then the default. The file is `settings.json` under
+`$OPENCODE_CONTEXT_WATCH_STATE_HOME` when that variable is non-empty,
+otherwise `${XDG_STATE_HOME:-~/.local/state}/opencode/context-watch`. Both
+`readSettings` and validation reuse `resolveOptions` from `src/config.ts`.
+
+The file is read fresh on every context hook, `status`, and `getSettings`
+call, so edits apply without an opencode restart; `ctx.options` changes still
+need a restart, and option problems are logged once at setup. Reading never
+creates the file or directory. The first `setSetting` edit creates the root
+with `mkdir -p`, writes a sibling temp file with mode `0600`, and renames it
+over `settings.json`, preserving other stored keys. Canonical resolved values
+are persisted (`warnPercent` as a normalized fraction).
+
+A missing file is silent. A malformed file logs `[context-watch]` and falls
+back; an invalid stored key logs and falls back to its `ctx.options` value then
+the default. Unknown keys in the file are ignored. `setSetting` accepts
+strict types: numbers (and `null` where allowed) for numeric config keys,
+booleans for booleans, a non-empty string for `message`, and returns a stable
+error without writing for an invalid key or value.
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -170,13 +206,13 @@ override, and no watcher; a config change needs an opencode restart.
 | `rearmTokens` | `5000` | Re-log after this many more tokens. |
 | `verbose` | `false` | Log every context warning to the service log. |
 | `message` | default template | Injection template; placeholders `{usage}` `{percent}` `{tokens}` `{window}`. |
+| `sidebar` | `true` | Show the TUI sidebar section. |
 
-A rejected value falls back to its own default and is written to the OpenCode
-service log with `console.error` as `[context-watch] <key>: <message>`; unknown
-keys and a non-object root are reported the same way. The plugin keeps running
-with the good keys. Headless `opencode2 run --print-logs` does not print plugin
-console output, so these lines are only visible in a service log or terminal
-run.
+A rejected value is written to the OpenCode service log with `console.error`
+as `[context-watch] <key>: <message>`; unknown option keys and a non-object
+root are reported the same way. The plugin keeps running with the good keys.
+Headless `opencode2 run --print-logs` does not print plugin console output, so
+these lines are only visible in a service log or terminal run.
 
 ## Error handling
 
