@@ -70,7 +70,7 @@ hand-edit or delete it here; change it centrally and run
   `{ data }` by the service client); its `model` is `{ id, providerID,
   variant }`. `session.step.ended` carries no model, so this is the fallback
   window source for a status call answered by another project instance.
-- `ctx.tool.transform` registers the `compact_context` tool with a `{ message }` input; it reads `context.sessionID`, then compacts and posts a steer prompt, returning `{ content }`.
+- `ctx.tool.transform` registers the `compact_context` tool with an empty input schema; it reads `context.sessionID`, then compacts and posts a `continue` steer prompt, returning `{ content }`.
 
 ## Critical Implementation Notes
 

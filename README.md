@@ -20,8 +20,10 @@
 > [!warning]
 > This plugin targets **OpenCode 2.x only**. On OpenCode 1.x it is a silent no-op:
 > there is no V1 support and no fallback path. See
-> [ADR-004](docs/decisions/ADR-004-v2-only-rewrite.md); the compaction tool API is
-> verified on OpenCode 2.3.0.
+> [ADR-004](docs/decisions/ADR-004-v2-only-rewrite.md) for the V2-only statement;
+> the compaction tool API is verified on OpenCode 2.3.0 and defined by
+> [ADR-005](docs/decisions/ADR-005-self-compact-tool.md) and
+> [ADR-006](docs/decisions/ADR-006-compact-continue-prompt.md).
 
 ## Installation
 
@@ -55,12 +57,12 @@ the conversation:
 ```
 [context-watch] Context 78% (102,400/128,000 tokens) is above this session's threshold.
 1. Persist only what your workflow requires: scratch space, memory, or task notes. Do not create a git commit unless the task asks for one.
-2. Call the compact_context tool with one continuation message describing how to resume the task from the summary.
+2. Call the compact_context tool to compact and continue.
 ```
 
 The agent reads that as part of the conversation, saves any required notes, then
 calls the plugin's `compact_context` tool. The tool compacts that session and
-posts the message as a steer prompt after the summary. Set `options` in
+posts `continue` as a steer prompt after the summary. Set `options` in
 `opencode.json` (restart opencode after editing it), or edit the settings file
 for live changes.
 
@@ -125,9 +127,9 @@ log or a terminal run.
   that request. The message is never stored, which is why it is added on every
   above-threshold request rather than only the first.
 - It registers a `compact_context` tool when the host supports tool registration.
-  The tool takes only `message`; it reads the calling session from the tool
-  context, admits a compaction with `session.compact`, then posts the text as a
-  steer prompt with `session.prompt`. Conflicts return a short failure result.
+  The tool takes no input; it reads the calling session from the tool context,
+  admits a compaction with `session.compact`, then posts `continue` as a steer
+  prompt with `session.prompt`. Conflicts return a short failure result.
 - It listens for `session.compaction.started`, `session.compaction.ended`, and
   `session.compaction.failed`. Warnings are suppressed while compaction runs,
   and the pre-compaction sample and rearm state are dropped when it ends or
@@ -155,8 +157,8 @@ Two limits worth knowing:
   cannot warn, because the pre-compaction sample is dropped. That is fine for a
   "wrap up soon" hint, and it is why the plugin does not ask OpenCode to
   re-serialize the transcript on every request.
-- OpenCode performs the compaction; the plugin only admits it. The continuation
-  text is a durable steer message after the checkpoint, unlike the transient
+- OpenCode performs the compaction; the plugin only admits it. The `continue`
+  prompt is a durable steer message after the checkpoint, unlike the transient
   warning.
 
 ## Docs

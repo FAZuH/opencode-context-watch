@@ -26,16 +26,16 @@ were probed on 2.3.0 (2026-11-20; see
 | `await ctx.tool.transform(cb)` | resolves `{ dispose() }`; `cb(editor)` is synchronous and `editor.add(definition)` registers a tool | the `compact_context` tool |
 | tool `execute(input, context)` | `context.sessionID` is the calling session; returns `{ content: string }` | session resolution and the result |
 | `await ctx.session.compact({ sessionID })` | admits a compaction and wakes the runner; rejects with `CompactionConflictError` | start the compaction |
-| `await ctx.session.prompt({ sessionID, text, delivery: "steer" })` | admits a user message; rejects with `PromptConflictError` | post the continuation after the summary |
+| `await ctx.session.prompt({ sessionID, text, delivery: "steer" })` | admits a user message; rejects with `PromptConflictError` | post `continue` after the summary |
 
 `session.usage.updated` also arrives on that stream. It is cumulative
 consumption for the whole session, not the current context size, so the plugin
 ignores it.
 
-The tool's `input` is a raw JSON Schema object with only a required `message`
-string. No `output` schema is registered. `ctx.tool` and the two session
-commands are optional in the structural types: a host without them still loads
-the plugin, and the tool reports a short failure result when called.
+The tool's `input` is an empty raw JSON Schema object with no properties or
+required fields. No `output` schema is registered. `ctx.tool` and the two
+session commands are optional in the structural types: a host without them
+still loads the plugin, and the tool reports a short failure result when called.
 
 ## Architecture
 
@@ -124,9 +124,9 @@ the first one would show the warning in that step and lose it on the next
 
 ## Compaction and session state
 
-The `compact_context` tool is the plugin's one compaction trigger. Its input is
-only `message`; it reads `sessionID` from the tool context, admits the compaction
-with `ctx.session.compact`, then posts the message with
+The `compact_context` tool is the plugin's one compaction trigger. It takes no
+input; it reads `sessionID` from the tool context, admits the compaction with
+`ctx.session.compact`, then posts `continue` with
 `ctx.session.prompt({ delivery: "steer" })`. Both calls are admit-and-wake and
 return before the work finishes. The inbox runs the compaction first and keeps
 the steer text verbatim after the checkpoint. Conflicts and other failures
@@ -225,10 +225,9 @@ these lines are only visible in a service log or terminal run.
   quietly when the abort signal fires. It must never reject into the session.
 - The context hook body cannot throw: every input is validated (`usageTotal`
   returns `undefined` without a sample, `assess` ignores a missing window).
-- The `compact_context` tool returns a short `{ content }` result for invalid
-  input, a missing calling session, a host without session compaction, and a
-  conflict or failure from either session call. It never throws into the
-  session loop.
+- The `compact_context` tool returns a short `{ content }` result for a missing
+  calling session, a host without session compaction, and a conflict or failure
+  from either session call. It never throws into the session loop.
 
 ## Verification
 

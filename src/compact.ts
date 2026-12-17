@@ -1,7 +1,4 @@
-/**
- * Session identity comes from the tool context, never from the model-supplied
- * input.
- */
+/** Session identity comes from the tool context. */
 
 import type { SessionCommands, ToolDefinition, ToolResult } from "./types";
 
@@ -18,17 +15,12 @@ export function compactContextTool(session: SessionCommands): ToolDefinition {
 	return {
 		name: "compact_context",
 		description:
-			"Compact the current session and post a continuation message after the summary.",
+			"Compact the current session and post a single continue prompt after the summary.",
 		input: {
 			type: "object",
-			properties: { message: { type: "string" } },
-			required: ["message"],
+			properties: {},
 		},
-		async execute(input, context): Promise<ToolResult> {
-			const message = (input as { message?: unknown } | undefined)?.message;
-			if (typeof message !== "string" || message.trim().length === 0) {
-				return result("compact_context requires a non-empty message.");
-			}
+		async execute(_input, context): Promise<ToolResult> {
 			const sessionID = context.sessionID;
 			if (typeof sessionID !== "string" || !sessionID) {
 				return result("compact_context has no calling session.");
@@ -53,7 +45,11 @@ export function compactContextTool(session: SessionCommands): ToolDefinition {
 			}
 
 			try {
-				await session.prompt({ sessionID, text: message, delivery: "steer" });
+				await session.prompt({
+					sessionID,
+					text: "continue",
+					delivery: "steer",
+				});
 			} catch (err) {
 				return result(
 					errorTag(err) === "PromptConflictError"
