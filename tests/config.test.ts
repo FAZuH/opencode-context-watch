@@ -25,6 +25,8 @@ describe("resolveOptions", () => {
 				" acme / fast ": 1,
 				"acme/team/tiny": 0,
 			},
+			idleCompactSubagents: true,
+			compactSubagents: true,
 		});
 		expect(problems).toEqual([]);
 		expect(options).toEqual({
@@ -38,6 +40,8 @@ describe("resolveOptions", () => {
 			compactModel: { providerID: "acme", id: "fast", variant: "low" },
 			idleCompactMinutes: 2.5,
 			idleCompactByModel: { "acme/fast": 1, "acme/team/tiny": 0 },
+			idleCompactSubagents: true,
+			compactSubagents: true,
 		});
 	});
 
@@ -237,6 +241,37 @@ describe("resolveOptions", () => {
 			expect(bad.options.idleCompactByModel).toEqual({});
 			expect(bad.options.warnTokens).toBe(42);
 			expect(bad.problems.map((p) => p.key)).toEqual(["idleCompactByModel"]);
+		}
+	});
+
+	test("idleCompactSubagents defaults to false and rejects non-booleans", () => {
+		expect(DEFAULTS.idleCompactSubagents).toBe(false);
+		expect(resolveOptions(undefined).options.idleCompactSubagents).toBe(false);
+		expect(
+			resolveOptions({ idleCompactSubagents: true }).options
+				.idleCompactSubagents,
+		).toBe(true);
+		for (const idleCompactSubagents of ["true", 1, null, {}, [true]]) {
+			const resolved = resolveOptions({ idleCompactSubagents, warnTokens: 42 });
+			expect(resolved.options.idleCompactSubagents).toBe(false);
+			expect(resolved.options.warnTokens).toBe(42);
+			expect(resolved.problems.map((p) => p.key)).toEqual([
+				"idleCompactSubagents",
+			]);
+		}
+	});
+
+	test("compactSubagents defaults to false and rejects non-booleans", () => {
+		expect(DEFAULTS.compactSubagents).toBe(false);
+		expect(resolveOptions(undefined).options.compactSubagents).toBe(false);
+		expect(
+			resolveOptions({ compactSubagents: true }).options.compactSubagents,
+		).toBe(true);
+		for (const compactSubagents of ["true", 1, null, {}, [true]]) {
+			const resolved = resolveOptions({ compactSubagents, warnTokens: 42 });
+			expect(resolved.options.compactSubagents).toBe(false);
+			expect(resolved.options.warnTokens).toBe(42);
+			expect(resolved.problems.map((p) => p.key)).toEqual(["compactSubagents"]);
 		}
 	});
 

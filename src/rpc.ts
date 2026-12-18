@@ -27,6 +27,8 @@ const SETTINGS_SCHEMA = {
 			type: "object",
 			additionalProperties: { type: "number" },
 		},
+		idleCompactSubagents: { type: "boolean" },
+		compactSubagents: { type: "boolean" },
 	},
 	required: [
 		"sidebar",
@@ -40,6 +42,8 @@ const SETTINGS_SCHEMA = {
 		"compactModel",
 		"idleCompactMinutes",
 		"idleCompactByModel",
+		"idleCompactSubagents",
+		"compactSubagents",
 	],
 	additionalProperties: false,
 } as const;

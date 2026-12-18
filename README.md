@@ -24,8 +24,9 @@
 > the compaction tool API is verified on OpenCode 2.3.0 and defined by
 > [ADR-005](docs/decisions/ADR-005-self-compact-tool.md),
 > [ADR-006](docs/decisions/ADR-006-compact-continue-prompt.md),
-> [ADR-007](docs/decisions/ADR-007-compact-model-override.md), and
-> [ADR-008](docs/decisions/ADR-008-idle-auto-compact.md).
+> [ADR-007](docs/decisions/ADR-007-compact-model-override.md),
+> [ADR-008](docs/decisions/ADR-008-idle-auto-compact.md), and
+> [ADR-009](docs/decisions/ADR-009-compact-subagents.md).
 
 ## Installation
 
@@ -68,11 +69,14 @@ posts `continue` as a steer prompt after the summary. Set `options` in
 `opencode.json` (restart opencode after editing it), or edit the settings file
 for live changes.
 
-A session left idle longer than `idleCompactMinutes` (default 5; override per
-model with `idleCompactByModel`) is compacted automatically once per idle
-period. Idle auto-compaction calls compaction only and never posts `continue`;
-it skips empty sessions, busy/archived sessions, and sessions already
-compacting.
+A session whose latest turn ended with at least 200,000 tokens of context
+(`input + output + cache.read + cache.write`) and stays idle longer than
+`idleCompactMinutes` (default 5; override per model with
+`idleCompactByModel`) is compacted automatically. Timers live in memory only:
+a restart or reload drops them, and historical sessions are never swept or
+compacted. Idle auto-compaction calls compaction only and never posts
+`continue`; it skips busy/archived sessions and skips subagent sessions unless
+`idleCompactSubagents` is `true`.
 
 ### Sidebar
 
@@ -110,8 +114,10 @@ writes it atomically through a sibling temp file and rename, mode `0600`.
 | `message` | — | Template with the placeholders `{usage}`, `{percent}`, `{tokens}`, `{window}`; the default tells the agent to call `compact_context` |
 | `sidebar` | `true` | Show the TUI sidebar section |
 | `compactModel` | `null` | Model ref `{ providerID, id, variant? }` to use for `compact_context` and idle auto-compaction, or `null` for no override; stored as an object or `null` |
+| `compactSubagents` | `false` | Allow threshold warnings and `compact_context` for subagent sessions (`parentID` non-empty); separate from `idleCompactSubagents`. Host threshold auto-compaction is outside plugin control |
 | `idleCompactMinutes` | `5` | Minutes a session may be idle before auto-compaction; `0` disables it |
 | `idleCompactByModel` | `{}` | Map `"providerID/modelID"` to minutes overriding the default for that model; `0` disables it there. Keys are trimmed and split on the first `/` |
+| `idleCompactSubagents` | `false` | Also compact subagent sessions (`parentID` non-empty) on idle when `true` |
 
 Either band can fire first, and either can be disabled with `null`. The percent
 band needs a known window; without one only the token band applies and `{usage}`
@@ -136,11 +142,21 @@ log or a terminal run.
   Cumulative `session.usage.updated` events are ignored on purpose.
 - On every model request over a threshold it appends a synthetic user message to
   that request. The message is never stored, which is why it is added on every
-  above-threshold request rather than only the first.
+  above-threshold request rather than only the first. A subagent session
+  (`parentID` non-empty from `session.get`, either top-level or `{ data }`
+  envelope) skips assessment, warning injection, and verbose logging unless
+  `compactSubagents` is `true`. The parentID lookup is cached per session and
+  cleared on `session.deleted`; a missing or failing `session.get` falls back
+  to root behavior.
 - It registers a `compact_context` tool when the host supports tool registration.
   The tool takes no input; it reads the calling session from the tool context,
   admits a compaction with `session.compact`, then posts `continue` as a steer
-  prompt with `session.prompt`. Conflicts return a short failure result.
+  prompt with `session.prompt`. Conflicts return a short failure result. When
+  the calling session is a subagent and `compactSubagents` is `false`, it
+  returns `compact_context is disabled for subagent sessions.` before calling
+  `session.compact` or `session.prompt`. Host OpenCode threshold
+  auto-compaction is not triggered by the plugin and remains outside its
+  control.
 - With a `compactModel` set, the tool reads the session's current model, switches
   to the compact model with `session.switchModel` before admitting the
   compaction, and remembers the original model as a pending override. On
@@ -153,32 +169,35 @@ log or a terminal run.
   `compactModel: null` (the default) makes no model-switch calls. A pending
   override still blocks a second `compact_context` call after the setting is
   cleared to `null`.
-- It arms one idle timer per session from `experimental.idle` or the fallback
-  `session.idle` event, using `idleCompactByModel` when the session model
-  matches or `idleCompactMinutes` otherwise. Activity (`session.status`
-  busy/retry, execution started, inbox enqueued/delivered, step started/ended,
-  or a context hook call) cancels it. On fire it re-checks the session with
-  `session.get`; it compacts only a still-idle, non-archived, non-empty session
-  that is not already compacting. It calls `session.compact` only and never
-  posts `continue`. A failure is logged and waits for the next idle period.
-  With `compactModel` set it switches and restores the original model on
-  `session.compaction.ended`/`.failed` without continuing, reusing the pending
-  override; a switch or admission failure restores immediately and does not
-  retry.
-- Idle watermarks (`{ sessionID: idleTimestamp }`) are stored under
-  `ctx.storage` key `context-watch.idle-compact.watermarks.v1` so a reload
-  does not duplicate a compaction for the same idle timestamp (compaction does
-  not advance `time.idle`). A leader startup sweep pages through
-  `session.list()` to resume remaining delays or compact already-elapsed idle
-  sessions, and every 60 seconds as a backup. Timers live in a shared runtime
-  and cleanup clears them; a missing storage keeps watermarks in memory and
-  logs once.
+- It tracks each session's latest completed-step context size from
+  `session.step.ended` as `input + output + cache.read + cache.write` (reasoning
+  excluded) and ignores steps while that session is compacting. When a turn
+  ends (`session.execution.succeeded`, `.failed`, or `.interrupted`) with at
+  least 200,000 tokens and an effective idle timeout above zero, it arms one
+  in-memory timer using `idleCompactByModel` for the session model or
+  `idleCompactMinutes`. If `idleCompactByModel` has overrides and the session
+  model cannot be resolved (missing/failing `session.get` or no model), it
+  skips scheduling/firing instead of assuming the global timeout; an empty map
+  uses the global timeout independent of model. Timers are never persisted and no `session.list` sweep
+  or historical-session reconstruction runs; reload or cleanup drops them.
+  Activity (`session.status` busy/retry, `session.execution.started`,
+  `session.inbox.enqueued`, or a context hook call) cancels the timer. On fire
+  it re-checks the context threshold, `session.get`, busy/archived state, and
+  skips subagent sessions (`parentID`) unless `idleCompactSubagents` is
+  `true`. It calls `session.compact` only and never posts `continue`.
+  Compaction start/end/failure and session deletion clear the timer and tracked
+  context; a failed compaction does not retry until a later turn records a
+  qualifying step. With `compactModel` set it switches and restores the original
+  model on `session.compaction.ended`/`.failed` without continuing, reusing the
+  pending override; a switch or admission failure restores immediately and does
+  not retry.
 - It listens for `session.compaction.started`, `session.compaction.ended`, and
   `session.compaction.failed`. Warnings are suppressed while compaction runs,
   and the pre-compaction sample and rearm state are dropped when it ends or
-  fails, so the first post-compaction request waits for a fresh sample.
-- It drops the per-session sample, rearm state, and compacting mark on
-  `session.deleted`.
+  fails, so the first post-compaction request waits for a fresh sample. Idle
+  timers and tracked idle context clear on started, ended, and failed.
+- It drops the per-session sample, rearm state, compacting mark, and idle
+  timer/context on `session.deleted`.
 - It registers a `context-watch` RPC when the host has `ctx.rpc.register`:
   `status({ sessionID })` returns the sample, the model window, the active
   bands, and the compacting flag, and `changed` fires on every completed step

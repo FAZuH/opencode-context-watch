@@ -22,6 +22,8 @@ export interface ContextWatchOptions {
 	compactModel?: CompactModel;
 	idleCompactMinutes?: number;
 	idleCompactByModel?: IdleCompactByModel;
+	idleCompactSubagents?: boolean;
+	compactSubagents?: boolean;
 }
 
 export interface ConfigProblem {
@@ -42,6 +44,8 @@ export const DEFAULTS: Required<ContextWatchOptions> = {
 	compactModel: null,
 	idleCompactMinutes: 5,
 	idleCompactByModel: {},
+	idleCompactSubagents: false,
+	compactSubagents: false,
 };
 
 export const COMPACT_MODEL_EXPECTED =
@@ -231,6 +235,30 @@ export function resolveOptions(raw: unknown): {
 		}
 	}
 
+	let idleCompactSubagents = DEFAULTS.idleCompactSubagents;
+	if (conf.idleCompactSubagents !== undefined) {
+		if (typeof conf.idleCompactSubagents === "boolean") {
+			idleCompactSubagents = conf.idleCompactSubagents;
+		} else {
+			problems.push({
+				key: "idleCompactSubagents",
+				message: `must be a boolean (got ${JSON.stringify(conf.idleCompactSubagents)})`,
+			});
+		}
+	}
+
+	let compactSubagents = DEFAULTS.compactSubagents;
+	if (conf.compactSubagents !== undefined) {
+		if (typeof conf.compactSubagents === "boolean") {
+			compactSubagents = conf.compactSubagents;
+		} else {
+			problems.push({
+				key: "compactSubagents",
+				message: `must be a boolean (got ${JSON.stringify(conf.compactSubagents)})`,
+			});
+		}
+	}
+
 	let compactModel: CompactModel = DEFAULTS.compactModel;
 	if (conf.compactModel !== undefined) {
 		const parsed = parseCompactModel(conf.compactModel);
@@ -274,6 +302,8 @@ export function resolveOptions(raw: unknown): {
 			compactModel,
 			idleCompactMinutes,
 			idleCompactByModel,
+			idleCompactSubagents,
+			compactSubagents,
 		},
 		problems,
 	};

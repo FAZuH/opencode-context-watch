@@ -150,6 +150,11 @@ export function readSettings(optionsRaw: unknown): ContextWatchSettings {
 		compactModel: pick("compactModel", base.compactModel),
 		idleCompactMinutes: pick("idleCompactMinutes", base.idleCompactMinutes),
 		idleCompactByModel: pick("idleCompactByModel", base.idleCompactByModel),
+		idleCompactSubagents: pick(
+			"idleCompactSubagents",
+			base.idleCompactSubagents,
+		),
+		compactSubagents: pick("compactSubagents", base.compactSubagents),
 	};
 }
 
@@ -201,6 +206,24 @@ export function validateSetting(
 				value: resolveOptions({ idleCompactMinutes: value }).options
 					.idleCompactMinutes,
 			};
+		}
+		case "idleCompactSubagents": {
+			if (typeof value !== "boolean") {
+				return {
+					ok: false,
+					error: "idleCompactSubagents must be a boolean",
+				};
+			}
+			return { ok: true, key: "idleCompactSubagents", value };
+		}
+		case "compactSubagents": {
+			if (typeof value !== "boolean") {
+				return {
+					ok: false,
+					error: "compactSubagents must be a boolean",
+				};
+			}
+			return { ok: true, key: "compactSubagents", value };
 		}
 		case "idleCompactByModel": {
 			const parsed = parseIdleCompactByModel(value);

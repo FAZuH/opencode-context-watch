@@ -22,6 +22,7 @@ import {
 	setSetting as writeSetting,
 } from "./settings";
 import { contextStatus } from "./status";
+import { createSubagentResolver } from "./subagent";
 import type {
 	PluginContext,
 	Registration,
@@ -49,9 +50,12 @@ const sessionIDOf = (data: unknown): string | undefined => {
 const ACTIVITY_EVENT_TYPES = new Set([
 	"session.execution.started",
 	"session.inbox.enqueued",
-	"session.inbox.delivered",
-	"session.step.started",
-	"session.step.ended",
+]);
+
+const EXECUTION_END_EVENT_TYPES = new Set([
+	"session.execution.succeeded",
+	"session.execution.failed",
+	"session.execution.interrupted",
 ]);
 
 export default {
@@ -97,6 +101,7 @@ export default {
 			compactAttempting,
 			getSettings: () => readSettings(ctx.options),
 		});
+		const subagents = createSubagentResolver(ctx.session);
 
 		const statusOf = async (sessionID: string) => {
 			const settings = readSettings(ctx.options);
@@ -197,10 +202,6 @@ export default {
 					signal: cancel.signal,
 				})) {
 					const sessionID = sessionIDOf(event.data);
-					if (event.type === "session.idle") {
-						if (sessionID) await idle.onIdle(sessionID);
-						continue;
-					}
 					if (event.type === "session.status") {
 						if (sessionID) {
 							const data = event.data as { status?: unknown } | undefined;
@@ -214,7 +215,7 @@ export default {
 					if (event.type === "session.compaction.started") {
 						if (sessionID) {
 							compacting.add(sessionID);
-							await idle.onCompactionStarted(sessionID);
+							idle.onCompactionStarted(sessionID);
 							await publish(sessionID);
 						}
 						continue;
@@ -229,6 +230,7 @@ export default {
 							compacting.delete(sessionID);
 							usage.delete(sessionID);
 							lastWarned.delete(sessionID);
+							idle.onCompactionEnded(sessionID);
 							if (event.type === "session.compaction.ended") {
 								await handleCompactionEnded(
 									ctx.session,
@@ -253,16 +255,22 @@ export default {
 							lastWindow.delete(sessionID);
 							compacting.delete(sessionID);
 							pendingOverrides.delete(sessionID);
-							await idle.onDeleted(sessionID);
+							subagents.forget(sessionID);
+							idle.onDeleted(sessionID);
 						}
+						continue;
+					}
+					if (sessionID && EXECUTION_END_EVENT_TYPES.has(event.type)) {
+						await idle.onExecutionEnded(sessionID);
 						continue;
 					}
 					if (event.type !== "session.step.ended") continue;
 					// A malformed payload must not throw out of the loop: that would
 					// kill the only usage source for the rest of the session.
 					const step = event.data as Partial<StepEndedData> | undefined;
-					if (!step || typeof step.sessionID !== "string" || !step.tokens)
-						continue;
+					if (!step || typeof step.sessionID !== "string") continue;
+					idle.onStepEnded(step.sessionID, step.tokens);
+					if (!step.tokens) continue;
 					usage.set(step.sessionID, step.tokens);
 					await publish(step.sessionID);
 				}
@@ -281,6 +289,7 @@ export default {
 							getSettings: () => readSettings(ctx.options),
 							pending: pendingOverrides,
 							attempting: compactAttempting,
+							isSubagent: (sessionID) => subagents.isSubagent(sessionID),
 						}),
 					);
 				});
@@ -291,7 +300,7 @@ export default {
 		}
 
 		const registration = await ctx.session
-			.hook("context", (event) => {
+			.hook("context", async (event) => {
 				idle.onActivity(event.sessionID);
 				if (compacting.has(event.sessionID)) return;
 				const settings = readSettings(ctx.options);
@@ -304,6 +313,11 @@ export default {
 				}
 				const tokens = usageTotal(usage.get(event.sessionID));
 				if (tokens === undefined) return;
+				if (!settings.compactSubagents) {
+					const subagent = await subagents.isSubagent(event.sessionID);
+					if (compacting.has(event.sessionID)) return;
+					if (subagent) return;
+				}
 				const result = assess(
 					settings,
 					tokens,
@@ -332,33 +346,16 @@ export default {
 				// tool registration running with nothing to dispose them.
 				cancel.abort();
 				toolRegistration?.dispose();
+				subagents.clear();
 				await idle.cleanup();
 				throw err;
 			});
 
-		let idleRegistration: Registration | undefined;
-		try {
-			idleRegistration = await ctx.session.hook(
-				"experimental.idle",
-				async (event) => {
-					if (typeof event?.sessionID === "string" && event.sessionID) {
-						await idle.onIdle(event.sessionID);
-					}
-				},
-			);
-		} catch (err) {
-			console.error(
-				`${PREFIX} experimental.idle hook unavailable; using session.idle events:`,
-				err,
-			);
-		}
-		await idle.activate();
-
 		return async () => {
 			cancel.abort();
 			toolRegistration?.dispose();
-			idleRegistration?.dispose();
 			registration.dispose();
+			subagents.clear();
 			await idle.cleanup();
 			await restorePendingOnCleanup(ctx.session, pendingOverrides);
 		};

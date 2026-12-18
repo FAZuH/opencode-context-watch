@@ -44,6 +44,7 @@ export interface SessionTime {
 
 export interface SessionInfo {
 	id?: string;
+	parentID?: string;
 	model?: { providerID?: unknown; id?: unknown; variant?: unknown };
 	tokens?: StepTokens;
 	time?: SessionTime;
@@ -52,11 +53,6 @@ export interface SessionInfo {
 export interface SessionListPage {
 	data?: SessionInfo[];
 	cursor?: { next?: string | null };
-}
-
-export interface IdleEvent {
-	sessionID: string;
-	background?: unknown[];
 }
 
 export interface Storage {
@@ -133,10 +129,6 @@ export interface PluginContext {
 		hook(
 			name: "context",
 			callback: (event: ContextEvent) => void | Promise<void>,
-		): Promise<Registration>;
-		hook(
-			name: "experimental.idle",
-			callback: (event: IdleEvent) => void | Promise<void>,
 		): Promise<Registration>;
 	} & SessionCommands;
 	storage?: Storage;

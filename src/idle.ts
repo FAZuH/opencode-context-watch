@@ -1,10 +1,10 @@
 /**
  * Idle auto-compaction — the idle-period domain.
  *
- * Tracks idle timestamps, effective per-model timeouts, one-shot timers, and
- * persisted watermarks so a session compacts at most once per idle period and
- * a reload continues instead of duplicating work. Timers live in a process-wide
- * runtime; the first ready plugin member leads reload and periodic sweeps.
+ * Keeps each session's latest completed-step context size and arms one
+ * in-memory timer when a turn ends above the minimum-token threshold. Timers
+ * are never persisted or rebuilt from history: reload/cleanup drops them, and
+ * only a later turn end re-arms compaction.
  */
 
 import {
@@ -15,6 +15,7 @@ import {
 	sameModelRef,
 } from "./compact";
 import type { ContextWatchSettings } from "./settings";
+import { sessionParentID } from "./subagent";
 import type {
 	ModelRef,
 	PluginContext,
@@ -25,76 +26,34 @@ import type {
 
 const PREFIX = "[context-watch]";
 
-export const IDLE_RUNTIME_KEY = Symbol.for("fazuh.context-watch.idle.v1");
-export const IDLE_WATERMARK_KEY = "context-watch.idle-compact.watermarks.v1";
-
-const IDLE_SWEEP_INTERVAL_MS = 60_000;
-const MAX_SWEEP_PAGES = 1_000;
+export const IDLE_COMPACT_MIN_TOKENS = 200_000;
 
 interface IdleTimer {
 	handle: ReturnType<typeof setTimeout>;
-	/** Expected server idle timestamp; undefined for a live transition timer. */
-	idleTimestamp?: number;
-	member: IdleMember;
+	armedAt: number;
 }
 
-export interface IdleMember {
-	ready: boolean;
+interface IdleMember {
 	stopped: boolean;
-	runtime: IdleRuntime;
 	ctx: PluginContext;
 	compacting: Set<string>;
 	pending: Map<string, PendingOverride>;
 	compactAttempting: Set<string>;
 	getSettings: () => ContextWatchSettings;
-	periodic?: ReturnType<typeof setTimeout>;
-	storageUnavailable: boolean;
+	context: Map<string, number>;
+	timers: Map<string, IdleTimer>;
+	firing: Set<string>;
+	epochs: Map<string, number>;
 	warnedCompactUnsupported: boolean;
 	warnedOverrideUnsupported: boolean;
 }
 
-export interface IdleRuntime {
-	members: Set<IdleMember>;
-	timers: Map<string, IdleTimer>;
-	watermarks: Map<string, number>;
-	loaded: boolean;
-	loading?: Promise<void>;
-	storageWarned: boolean;
-	firing: Set<string>;
-	sweeping: boolean;
-	writeChain: Promise<void>;
-	epochs: Map<string, number>;
-}
+const epochOf = (member: IdleMember, sessionID: string): number =>
+	member.epochs.get(sessionID) ?? 0;
 
-const runtimeHost = globalThis as { [IDLE_RUNTIME_KEY]?: IdleRuntime };
-
-function runtimeFor(): IdleRuntime {
-	const existing = runtimeHost[IDLE_RUNTIME_KEY];
-	if (existing) return existing;
-	const created: IdleRuntime = {
-		members: new Set(),
-		timers: new Map(),
-		watermarks: new Map(),
-		loaded: false,
-		storageWarned: false,
-		firing: new Set(),
-		sweeping: false,
-		writeChain: Promise.resolve(),
-		epochs: new Map(),
-	};
-	runtimeHost[IDLE_RUNTIME_KEY] = created;
-	return created;
-}
-
-const epochOf = (runtime: IdleRuntime, sessionID: string): number =>
-	runtime.epochs.get(sessionID) ?? 0;
-
-const bumpEpoch = (runtime: IdleRuntime, sessionID: string): void => {
-	runtime.epochs.set(sessionID, epochOf(runtime, sessionID) + 1);
+const bumpEpoch = (member: IdleMember, sessionID: string): void => {
+	member.epochs.set(sessionID, epochOf(member, sessionID) + 1);
 };
-
-const syntheticIdleMarker = (runtime: IdleRuntime, sessionID: string): number =>
-	-(epochOf(runtime, sessionID) + 1);
 
 const parseTimestamp = (value: unknown): number | undefined => {
 	if (typeof value === "number") {
@@ -131,15 +90,17 @@ const truthyFlag = (value: unknown): boolean => {
 	return Boolean(value);
 };
 
-/** Sum a session's cumulative token buckets. Missing tokens or a sum <= 0
- * means the session is empty and idle auto-compaction skips it. */
+/**
+ * Context size for idle scheduling: input + output + cache.read + cache.write.
+ * Reasoning is excluded, matching the reference idle-compaction plugin.
+ * Missing or malformed buckets read as zero.
+ */
 export function sessionTokenTotal(tokens: StepTokens | undefined): number {
 	const value = (raw: unknown): number =>
 		typeof raw === "number" && Number.isFinite(raw) ? raw : 0;
 	return (
 		value(tokens?.input) +
 		value(tokens?.output) +
-		value(tokens?.reasoning) +
 		value(tokens?.cache?.read) +
 		value(tokens?.cache?.write)
 	);
@@ -175,6 +136,21 @@ export function isSessionBusyOrArchived(
 	return isSessionBusy(session) || isSessionArchived(session);
 }
 
+const idleModelKey = (
+	model: { providerID?: unknown; id?: unknown } | undefined,
+): string | undefined => {
+	const providerID =
+		typeof model?.providerID === "string" ? model.providerID.trim() : "";
+	const id = typeof model?.id === "string" ? model.id.trim() : "";
+	return providerID.length > 0 && id.length > 0
+		? `${providerID}/${id}`
+		: undefined;
+};
+
+const hasPerModelTimeouts = (
+	settings: Pick<ContextWatchSettings, "idleCompactByModel">,
+): boolean => Object.keys(settings.idleCompactByModel ?? {}).length > 0;
+
 export function effectiveIdleMinutes(
 	settings: Pick<
 		ContextWatchSettings,
@@ -182,14 +158,9 @@ export function effectiveIdleMinutes(
 	>,
 	model: { providerID?: unknown; id?: unknown } | undefined,
 ): number {
-	const providerID =
-		typeof model?.providerID === "string" ? model.providerID.trim() : "";
-	const id = typeof model?.id === "string" ? model.id.trim() : "";
-	if (providerID.length > 0 && id.length > 0) {
-		const key = `${providerID}/${id}`;
-		if (Object.hasOwn(settings.idleCompactByModel, key)) {
-			return settings.idleCompactByModel[key] ?? 0;
-		}
+	const key = idleModelKey(model);
+	if (key !== undefined && Object.hasOwn(settings.idleCompactByModel, key)) {
+		return settings.idleCompactByModel[key] ?? 0;
 	}
 	return settings.idleCompactMinutes;
 }
@@ -221,44 +192,20 @@ const sessionRecordOf = (response: unknown): SessionInfo | undefined => {
 	return response as SessionInfo;
 };
 
-const parseListPage = (
-	response: unknown,
-): { sessions: SessionInfo[]; next?: string } => {
-	if (Array.isArray(response)) {
-		return { sessions: response as SessionInfo[] };
-	}
-	if (!response || typeof response !== "object") return { sessions: [] };
-	const outer = response as {
-		data?: unknown;
-		cursor?: { next?: unknown };
-	};
-	const outerNext =
-		typeof outer.cursor?.next === "string" ? outer.cursor.next : undefined;
-	if (Array.isArray(outer.data)) {
-		return { sessions: outer.data as SessionInfo[], next: outerNext };
-	}
-	if (outer.data && typeof outer.data === "object") {
-		const inner = outer.data as {
-			data?: unknown;
-			cursor?: { next?: unknown };
-		};
-		if (Array.isArray(inner.data)) {
-			const innerNext =
-				typeof inner.cursor?.next === "string" ? inner.cursor.next : outerNext;
-			return { sessions: inner.data as SessionInfo[], next: innerNext };
-		}
-	}
-	return { sessions: [], next: outerNext };
-};
+interface FetchedSession {
+	session: SessionInfo;
+	parentID?: string;
+}
 
-async function getSession(
+async function fetchSession(
 	member: IdleMember,
 	sessionID: string,
-): Promise<SessionInfo | undefined> {
-	const session = member.ctx.session;
-	if (typeof session.get !== "function") return undefined;
+): Promise<FetchedSession | undefined> {
+	const sessionCommand = member.ctx.session;
+	if (typeof sessionCommand.get !== "function") return undefined;
+	let response: unknown;
 	try {
-		return sessionRecordOf(await session.get({ sessionID }));
+		response = await sessionCommand.get({ sessionID });
 	} catch (err) {
 		if (!member.stopped) {
 			console.error(
@@ -268,217 +215,62 @@ async function getSession(
 		}
 		return undefined;
 	}
+	const session = sessionRecordOf(response);
+	if (!session) return undefined;
+	const recordParent =
+		typeof session.parentID === "string" && session.parentID.trim().length > 0
+			? session.parentID.trim()
+			: undefined;
+	return { session, parentID: sessionParentID(response) ?? recordParent };
 }
 
-async function listSessions(member: IdleMember): Promise<SessionInfo[]> {
-	const session = member.ctx.session;
-	if (typeof session.list !== "function") return [];
-	const sessions: SessionInfo[] = [];
-	const seen = new Set<string>();
-	let cursor: string | undefined;
-	for (let page = 0; page < MAX_SWEEP_PAGES; page++) {
-		let response: unknown;
-		try {
-			response = await session.list(cursor ? { cursor } : undefined);
-		} catch (err) {
-			if (!member.stopped) {
-				console.error(`${PREFIX} idle sweep session list failed:`, err);
-			}
-			break;
-		}
-		const parsed = parseListPage(response);
-		sessions.push(...parsed.sessions);
-		const next = parsed.next;
-		if (!next || seen.has(next)) break;
-		seen.add(next);
-		cursor = next;
-	}
-	return sessions;
-}
-
-function warnStorageOnce(
-	runtime: IdleRuntime,
-	message: string,
-	err?: unknown,
-): void {
-	if (runtime.storageWarned) return;
-	runtime.storageWarned = true;
-	if (err !== undefined) {
-		console.error(
-			`${PREFIX} idle compaction watermark storage ${message}:`,
-			err,
-		);
-	} else {
-		console.error(
-			`${PREFIX} idle compaction watermark storage ${message}; continuing in memory only`,
-		);
-	}
-}
-
-async function ensureWatermarksLoaded(
-	runtime: IdleRuntime,
-	member: IdleMember,
-): Promise<void> {
-	if (runtime.loaded || member.storageUnavailable) return;
-	if (runtime.loading) {
-		await runtime.loading;
-		return;
-	}
-	const storage = member.ctx.storage;
-	const get = storage?.get;
-	if (typeof get !== "function") return;
-	const load = (async () => {
-		try {
-			const raw = await get.call(storage, IDLE_WATERMARK_KEY);
-			if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-				for (const [sessionID, value] of Object.entries(
-					raw as Record<string, unknown>,
-				)) {
-					if (
-						typeof value === "number" &&
-						Number.isFinite(value) &&
-						!runtime.watermarks.has(sessionID)
-					) {
-						runtime.watermarks.set(sessionID, value);
-					}
-				}
-			}
-			runtime.loaded = true;
-		} catch (err) {
-			member.storageUnavailable = true;
-			warnStorageOnce(runtime, "read failed", err);
-		}
-	})();
-	runtime.loading = load;
-	try {
-		await load;
-	} finally {
-		if (runtime.loading === load) runtime.loading = undefined;
-	}
-}
-
-async function persistWatermarks(
-	runtime: IdleRuntime,
-	member: IdleMember,
-): Promise<void> {
-	if (member.storageUnavailable) return;
-	const run = async (): Promise<void> => {
-		if (member.storageUnavailable) return;
-		const storage = member.ctx.storage;
-		if (typeof storage?.set !== "function") {
-			member.storageUnavailable = true;
-			warnStorageOnce(
-				runtime,
-				"unavailable (ctx.storage.set missing); watermarks kept in memory only",
-			);
-			return;
-		}
-		try {
-			if (
-				runtime.watermarks.size === 0 &&
-				typeof storage.remove === "function"
-			) {
-				await storage.remove(IDLE_WATERMARK_KEY);
-				return;
-			}
-			const snapshot: Record<string, number> = {};
-			for (const [sessionID, stamp] of runtime.watermarks) {
-				snapshot[sessionID] = stamp;
-			}
-			await storage.set(IDLE_WATERMARK_KEY, snapshot);
-		} catch (err) {
-			member.storageUnavailable = true;
-			warnStorageOnce(
-				runtime,
-				"write failed; watermarks kept in memory only",
-				err,
-			);
-		}
-	};
-	runtime.writeChain = runtime.writeChain.then(run);
-	await runtime.writeChain;
-}
-
-async function setWatermark(
-	runtime: IdleRuntime,
-	member: IdleMember,
-	sessionID: string,
-	stamp: number,
-): Promise<void> {
-	runtime.watermarks.set(sessionID, stamp);
-	await persistWatermarks(runtime, member);
-}
-
-async function removeWatermark(
-	runtime: IdleRuntime,
-	member: IdleMember,
-	sessionID: string,
-): Promise<void> {
-	if (!runtime.watermarks.has(sessionID)) return;
-	runtime.watermarks.delete(sessionID);
-	await persistWatermarks(runtime, member);
-}
-
-function cancelTimer(runtime: IdleRuntime, sessionID: string): void {
-	const entry = runtime.timers.get(sessionID);
+function cancelTimer(member: IdleMember, sessionID: string): void {
+	const entry = member.timers.get(sessionID);
 	if (!entry) return;
 	clearTimeout(entry.handle);
-	runtime.timers.delete(sessionID);
+	member.timers.delete(sessionID);
 }
 
-function scheduleIdleTimer(
+function armTimer(
 	member: IdleMember,
 	sessionID: string,
 	delayMs: number,
-	expectedIdleTimestamp?: number,
+	armedAt: number,
 ): void {
-	if (member.stopped) return;
-	const runtime = member.runtime;
 	const handle = setTimeout(
 		() => {
-			const current = runtime.timers.get(sessionID);
-			if (current && current.handle === handle) {
-				runtime.timers.delete(sessionID);
-			}
 			if (member.stopped) return;
-			void attemptIdleCompact(member, sessionID, expectedIdleTimestamp);
+			const current = member.timers.get(sessionID);
+			if (!current || current.handle !== handle) return;
+			member.timers.delete(sessionID);
+			void attemptIdleCompact(member, sessionID, armedAt).catch((err) => {
+				if (!member.stopped) {
+					console.error(
+						`${PREFIX} idle compaction failed for ${sessionID}:`,
+						err,
+					);
+				}
+			});
 		},
 		Math.max(0, delayMs),
 	);
 	handle.unref?.();
-	runtime.timers.set(sessionID, {
-		handle,
-		idleTimestamp: expectedIdleTimestamp,
-		member,
-	});
+	member.timers.set(sessionID, { handle, armedAt });
 }
 
-function armSweepTimer(
-	member: IdleMember,
-	sessionID: string,
-	idleTimestamp: number,
-	delayMs: number,
-): void {
-	const runtime = member.runtime;
-	const existing = runtime.timers.get(sessionID);
-	if (existing) {
-		if (existing.idleTimestamp === undefined) return;
-		if (existing.idleTimestamp === idleTimestamp) return;
-		cancelTimer(runtime, sessionID);
-	}
-	if (delayMs <= 0) {
-		void attemptIdleCompact(member, sessionID, idleTimestamp);
-		return;
-	}
-	scheduleIdleTimer(member, sessionID, delayMs, idleTimestamp);
+function clearSession(member: IdleMember, sessionID: string): void {
+	cancelTimer(member, sessionID);
+	member.context.delete(sessionID);
+	bumpEpoch(member, sessionID);
 }
 
 async function compactPlain(
 	member: IdleMember,
 	sessionID: string,
 ): Promise<boolean> {
+	if (typeof member.ctx.session.compact !== "function") return false;
 	try {
-		await member.ctx.session.compact?.({ sessionID });
+		await member.ctx.session.compact({ sessionID });
 		return true;
 	} catch (err) {
 		if (!member.stopped) {
@@ -495,9 +287,8 @@ async function performIdleCompaction(
 	settings: ContextWatchSettings,
 	epoch: number,
 ): Promise<void> {
-	const runtime = member.runtime;
 	const aborted = (): boolean =>
-		member.stopped || epochOf(runtime, sessionID) !== epoch;
+		member.stopped || epochOf(member, sessionID) !== epoch;
 	const compactModel = settings.compactModel;
 	if (!compactModel) {
 		if (aborted()) return;
@@ -609,35 +400,49 @@ async function performIdleCompaction(
 async function attemptIdleCompact(
 	member: IdleMember,
 	sessionID: string,
-	expectedIdleTimestamp?: number,
+	armedAt?: number,
 ): Promise<void> {
-	const runtime = member.runtime;
 	if (member.stopped) return;
-	if (runtime.firing.has(sessionID)) return;
-	runtime.firing.add(sessionID);
-	const epoch = epochOf(runtime, sessionID);
+	if (member.firing.has(sessionID)) return;
+	member.firing.add(sessionID);
+	const epoch = epochOf(member, sessionID);
 	const aborted = (): boolean =>
-		member.stopped || epochOf(runtime, sessionID) !== epoch;
+		member.stopped || epochOf(member, sessionID) !== epoch;
 	try {
-		const session = await getSession(member, sessionID);
-		if (aborted() || !session) return;
-		if (isSessionBusyOrArchived(session)) return;
-		const currentStamp = sessionIdleTimestamp(session);
+		if ((member.context.get(sessionID) ?? 0) < IDLE_COMPACT_MIN_TOKENS) {
+			return;
+		}
 		if (
-			expectedIdleTimestamp !== undefined &&
-			currentStamp !== expectedIdleTimestamp
+			member.compacting.has(sessionID) ||
+			member.pending.has(sessionID) ||
+			member.compactAttempting.has(sessionID)
 		) {
 			return;
 		}
-		const stamp =
-			expectedIdleTimestamp ??
-			currentStamp ??
-			syntheticIdleMarker(runtime, sessionID);
 		const settings = member.getSettings();
+		const fetched = await fetchSession(member, sessionID);
+		if (aborted() || !fetched) return;
+		const { session, parentID } = fetched;
+		if (isSessionBusyOrArchived(session)) return;
+		if (parentID && !settings.idleCompactSubagents) return;
+		if (hasPerModelTimeouts(settings) && !idleModelKey(session.model)) return;
 		const minutes = effectiveIdleMinutes(settings, session.model);
 		if (!(minutes > 0)) return;
-		if (runtime.watermarks.get(sessionID) === stamp) return;
-
+		const effectiveMs = minutes * 60_000;
+		if (armedAt !== undefined && Date.now() - armedAt < effectiveMs) {
+			if (aborted()) return;
+			armTimer(
+				member,
+				sessionID,
+				effectiveMs - (Date.now() - armedAt),
+				armedAt,
+			);
+			return;
+		}
+		if ((member.context.get(sessionID) ?? 0) < IDLE_COMPACT_MIN_TOKENS) {
+			return;
+		}
+		if (aborted()) return;
 		if (typeof member.ctx.session.compact !== "function") {
 			if (!member.warnedCompactUnsupported) {
 				member.warnedCompactUnsupported = true;
@@ -647,50 +452,17 @@ async function attemptIdleCompact(
 			}
 			return;
 		}
-
 		if (
 			member.compacting.has(sessionID) ||
 			member.pending.has(sessionID) ||
 			member.compactAttempting.has(sessionID)
 		) {
-			if (aborted()) return;
-			await setWatermark(runtime, member, sessionID, stamp);
 			return;
 		}
-
-		if (sessionTokenTotal(session.tokens) <= 0) {
-			if (aborted()) return;
-			await setWatermark(runtime, member, sessionID, stamp);
-			return;
-		}
-		if (aborted()) return;
-		if (member.compactAttempting.has(sessionID)) return;
+		member.context.delete(sessionID);
 		member.compactAttempting.add(sessionID);
 		try {
-			await setWatermark(runtime, member, sessionID, stamp);
-			if (aborted()) return;
-			const confirmed = await getSession(member, sessionID);
-			if (aborted() || !confirmed) return;
-			if (isSessionBusyOrArchived(confirmed)) return;
-			const confirmedStamp = sessionIdleTimestamp(confirmed);
-			if (expectedIdleTimestamp !== undefined) {
-				if (confirmedStamp !== expectedIdleTimestamp) return;
-			} else {
-				const confirmedMarker =
-					confirmedStamp ?? syntheticIdleMarker(runtime, sessionID);
-				if (confirmedMarker !== stamp) return;
-			}
-			if (member.compacting.has(sessionID) || member.pending.has(sessionID)) {
-				return;
-			}
-			if (aborted()) return;
-			await performIdleCompaction(
-				member,
-				confirmed,
-				sessionID,
-				settings,
-				epoch,
-			);
+			await performIdleCompaction(member, session, sessionID, settings, epoch);
 		} finally {
 			member.compactAttempting.delete(sessionID);
 		}
@@ -699,202 +471,87 @@ async function attemptIdleCompact(
 			console.error(`${PREFIX} idle compaction failed for ${sessionID}:`, err);
 		}
 	} finally {
-		runtime.firing.delete(sessionID);
+		member.firing.delete(sessionID);
 	}
 }
 
-async function onIdle(member: IdleMember, sessionID: string): Promise<void> {
+function onStepEnded(
+	member: IdleMember,
+	sessionID: string,
+	tokens: StepTokens | undefined,
+): void {
 	if (member.stopped || !sessionID) return;
-	const runtime = member.runtime;
-	const epoch = epochOf(runtime, sessionID);
-	const aborted = (): boolean =>
-		member.stopped || epochOf(runtime, sessionID) !== epoch;
-	await ensureWatermarksLoaded(runtime, member);
-	if (aborted()) return;
-	if (runtime.timers.has(sessionID)) return;
-	if (
-		member.compacting.has(sessionID) ||
-		member.pending.has(sessionID) ||
-		member.compactAttempting.has(sessionID) ||
-		runtime.firing.has(sessionID)
-	) {
-		return;
-	}
-	const session = await getSession(member, sessionID);
-	if (aborted() || !session) return;
-	if (isSessionBusyOrArchived(session)) return;
-	const settings = member.getSettings();
-	const minutes = effectiveIdleMinutes(settings, session.model);
-	if (!(minutes > 0)) return;
-	const stamp = sessionIdleTimestamp(session);
-	if (stamp === undefined) {
-		const marker = syntheticIdleMarker(runtime, sessionID);
-		if (runtime.watermarks.get(sessionID) === marker) return;
-	}
-	if (runtime.timers.has(sessionID)) return;
-	if (
-		member.compacting.has(sessionID) ||
-		member.pending.has(sessionID) ||
-		member.compactAttempting.has(sessionID) ||
-		runtime.firing.has(sessionID)
-	) {
-		return;
-	}
-	if (aborted()) return;
-	scheduleIdleTimer(member, sessionID, minutes * 60_000, undefined);
+	if (member.compacting.has(sessionID)) return;
+	member.context.set(sessionID, sessionTokenTotal(tokens));
 }
 
 function onActivity(member: IdleMember, sessionID: string): void {
 	if (!sessionID) return;
-	const runtime = member.runtime;
-	cancelTimer(runtime, sessionID);
-	bumpEpoch(runtime, sessionID);
+	cancelTimer(member, sessionID);
+	bumpEpoch(member, sessionID);
 }
 
-async function onCompactionStarted(
+async function onExecutionEnded(
 	member: IdleMember,
 	sessionID: string,
 ): Promise<void> {
 	if (member.stopped || !sessionID) return;
-	const runtime = member.runtime;
-	const entry = runtime.timers.get(sessionID);
-	const hadTimer = entry !== undefined;
-	let stamp = entry?.idleTimestamp;
-	cancelTimer(runtime, sessionID);
-	if (stamp === undefined) {
-		const session = await getSession(member, sessionID);
-		if (member.stopped) return;
-		if (session) {
-			stamp =
-				sessionIdleTimestamp(session) ??
-				(hadTimer ? syntheticIdleMarker(runtime, sessionID) : undefined);
-		}
+	cancelTimer(member, sessionID);
+	bumpEpoch(member, sessionID);
+	const epoch = epochOf(member, sessionID);
+	const aborted = (): boolean =>
+		member.stopped || epochOf(member, sessionID) !== epoch;
+	if (
+		(member.context.get(sessionID) ?? 0) < IDLE_COMPACT_MIN_TOKENS ||
+		member.compacting.has(sessionID)
+	) {
+		return;
 	}
-	if (stamp !== undefined) {
-		await setWatermark(runtime, member, sessionID, stamp);
+	const settings = member.getSettings();
+	let minutes: number;
+	if (hasPerModelTimeouts(settings)) {
+		const fetched = await fetchSession(member, sessionID);
+		if (aborted()) return;
+		if (!fetched || !idleModelKey(fetched.session.model)) return;
+		minutes = effectiveIdleMinutes(settings, fetched.session.model);
+	} else {
+		minutes = settings.idleCompactMinutes;
 	}
+	if (!(minutes > 0)) return;
+	if (aborted()) return;
+	if (
+		(member.context.get(sessionID) ?? 0) < IDLE_COMPACT_MIN_TOKENS ||
+		member.compacting.has(sessionID)
+	) {
+		return;
+	}
+	armTimer(member, sessionID, minutes * 60_000, Date.now());
 }
 
-async function onDeleted(member: IdleMember, sessionID: string): Promise<void> {
-	if (!sessionID) return;
-	const runtime = member.runtime;
-	cancelTimer(runtime, sessionID);
-	bumpEpoch(runtime, sessionID);
-	await removeWatermark(runtime, member, sessionID);
+function onCompactionStarted(member: IdleMember, sessionID: string): void {
+	if (member.stopped || !sessionID) return;
+	clearSession(member, sessionID);
 }
 
-const leads = (runtime: IdleRuntime, member: IdleMember): boolean =>
-	[...runtime.members].find((other) => other.ready) === member;
-
-async function runSweep(member: IdleMember): Promise<void> {
-	const runtime = member.runtime;
-	await ensureWatermarksLoaded(runtime, member);
-	const sessions = await listSessions(member);
-	if (member.stopped) return;
-	for (const session of sessions) {
-		if (member.stopped) return;
-		const sessionID = typeof session.id === "string" ? session.id : undefined;
-		if (!sessionID) continue;
-		if (isSessionBusyOrArchived(session)) {
-			cancelTimer(runtime, sessionID);
-			continue;
-		}
-		const settings = member.getSettings();
-		const minutes = effectiveIdleMinutes(settings, session.model);
-		if (!(minutes > 0)) {
-			cancelTimer(runtime, sessionID);
-			continue;
-		}
-		const existing = runtime.timers.get(sessionID);
-		if (existing && existing.idleTimestamp === undefined) continue;
-		const stamp = sessionIdleTimestamp(session);
-		if (stamp === undefined) continue;
-
-		if (runtime.watermarks.get(sessionID) === stamp) {
-			cancelTimer(runtime, sessionID);
-			continue;
-		}
-		if (
-			member.compacting.has(sessionID) ||
-			member.pending.has(sessionID) ||
-			member.compactAttempting.has(sessionID)
-		) {
-			cancelTimer(runtime, sessionID);
-			await setWatermark(runtime, member, sessionID, stamp);
-			continue;
-		}
-		if (runtime.firing.has(sessionID)) continue;
-		const timeoutMs = minutes * 60_000;
-		const elapsed = Date.now() - stamp;
-		if (elapsed >= timeoutMs) {
-			cancelTimer(runtime, sessionID);
-			await attemptIdleCompact(member, sessionID, stamp);
-		} else {
-			armSweepTimer(member, sessionID, stamp, timeoutMs - elapsed);
-		}
-	}
+function onCompactionEnded(member: IdleMember, sessionID: string): void {
+	if (member.stopped || !sessionID) return;
+	clearSession(member, sessionID);
 }
 
-async function sweepAsLeader(member: IdleMember): Promise<void> {
-	const runtime = member.runtime;
-	if (member.stopped || !leads(runtime, member)) return;
-	if (runtime.sweeping) return;
-	runtime.sweeping = true;
-	try {
-		await runSweep(member);
-	} catch (err) {
-		if (!member.stopped) {
-			console.error(`${PREFIX} idle sweep failed:`, err);
-		}
-	} finally {
-		runtime.sweeping = false;
-	}
-}
-
-function schedulePeriodicSweep(member: IdleMember): void {
-	if (member.stopped) return;
-	member.periodic = setTimeout(() => {
-		if (member.stopped) return;
-		void sweepAsLeader(member);
-		schedulePeriodicSweep(member);
-	}, IDLE_SWEEP_INTERVAL_MS);
-	member.periodic.unref?.();
-}
-
-async function activate(member: IdleMember): Promise<void> {
-	if (member.stopped) return;
-	member.ready = true;
-	if (leads(member.runtime, member)) {
-		await sweepAsLeader(member);
-	}
-	schedulePeriodicSweep(member);
+function onDeleted(member: IdleMember, sessionID: string): void {
+	if (member.stopped || !sessionID) return;
+	clearSession(member, sessionID);
 }
 
 async function cleanup(member: IdleMember): Promise<void> {
 	if (member.stopped) return;
 	member.stopped = true;
-	member.ready = false;
-	if (member.periodic) {
-		clearTimeout(member.periodic);
-		member.periodic = undefined;
-	}
-	const runtime = member.runtime;
-	runtime.members.delete(member);
+	for (const entry of member.timers.values()) clearTimeout(entry.handle);
+	member.timers.clear();
+	member.context.clear();
 	member.compactAttempting.clear();
-	for (const [sessionID, entry] of [...runtime.timers]) {
-		if (entry.member === member || runtime.members.size === 0) {
-			clearTimeout(entry.handle);
-			runtime.timers.delete(sessionID);
-		}
-	}
-	await runtime.writeChain.catch(() => undefined);
-	if (runtime.members.size === 0) {
-		for (const entry of runtime.timers.values()) clearTimeout(entry.handle);
-		runtime.timers.clear();
-		if (runtimeHost[IDLE_RUNTIME_KEY] === runtime) {
-			delete runtimeHost[IDLE_RUNTIME_KEY];
-		}
-	}
+	member.firing.clear();
+	member.epochs.clear();
 }
 
 export interface IdleAutoCompactOptions {
@@ -906,39 +563,39 @@ export interface IdleAutoCompactOptions {
 }
 
 export interface IdleAutoCompact {
-	onIdle(sessionID: string): Promise<void>;
+	onStepEnded(sessionID: string, tokens: StepTokens | undefined): void;
 	onActivity(sessionID: string): void;
-	onCompactionStarted(sessionID: string): Promise<void>;
-	onDeleted(sessionID: string): Promise<void>;
-	activate(): Promise<void>;
+	onExecutionEnded(sessionID: string): Promise<void>;
+	onCompactionStarted(sessionID: string): void;
+	onCompactionEnded(sessionID: string): void;
+	onDeleted(sessionID: string): void;
 	cleanup(): Promise<void>;
 }
 
 export async function startIdleAutoCompact(
 	options: IdleAutoCompactOptions,
 ): Promise<IdleAutoCompact> {
-	const runtime = runtimeFor();
 	const member: IdleMember = {
-		ready: false,
 		stopped: false,
-		runtime,
 		ctx: options.ctx,
 		compacting: options.compacting,
 		pending: options.pending,
 		compactAttempting: options.compactAttempting,
 		getSettings: options.getSettings,
-		storageUnavailable: false,
+		context: new Map(),
+		timers: new Map(),
+		firing: new Set(),
+		epochs: new Map(),
 		warnedCompactUnsupported: false,
 		warnedOverrideUnsupported: false,
 	};
-	runtime.members.add(member);
-	await ensureWatermarksLoaded(runtime, member);
 	return {
-		onIdle: (sessionID) => onIdle(member, sessionID),
+		onStepEnded: (sessionID, tokens) => onStepEnded(member, sessionID, tokens),
 		onActivity: (sessionID) => onActivity(member, sessionID),
+		onExecutionEnded: (sessionID) => onExecutionEnded(member, sessionID),
 		onCompactionStarted: (sessionID) => onCompactionStarted(member, sessionID),
+		onCompactionEnded: (sessionID) => onCompactionEnded(member, sessionID),
 		onDeleted: (sessionID) => onDeleted(member, sessionID),
-		activate: () => activate(member),
 		cleanup: () => cleanup(member),
 	};
 }

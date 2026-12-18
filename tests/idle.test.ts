@@ -7,19 +7,22 @@ import {
 	spyOn,
 	test,
 } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
-	IDLE_RUNTIME_KEY,
-	IDLE_WATERMARK_KEY,
+	IDLE_COMPACT_MIN_TOKENS,
 	isSessionArchived,
 	isSessionBusy,
 	sessionIdleTimestamp,
+	sessionTokenTotal,
 } from "../src/idle";
 import plugin from "../src/index";
+import { setSetting as writeSetting } from "../src/settings";
 import type {
 	ContextEvent,
 	ContextMessage,
-	IdleEvent,
 	ModelInfo,
 	ModelRef,
 	PluginContext,
@@ -30,17 +33,23 @@ import type {
 
 const BASE = Date.parse("2026-01-01T00:00:00Z");
 const MINUTE = 60_000;
+const HIGH = 200_000;
 
 const MODELS: ModelInfo[] = [
-	{ id: "big", providerID: "acme", limit: { context: 100_000 } },
-	{ id: "fast", providerID: "acme", limit: { context: 100_000 } },
+	{ id: "big", providerID: "acme", limit: { context: 1_000_000 } },
+	{ id: "fast", providerID: "acme", limit: { context: 1_000_000 } },
 ];
 
 const BIG: ModelRef = { providerID: "acme", id: "big" };
 const FAST: ModelRef = { providerID: "acme", id: "fast" };
+const DEEPSEEK: ModelRef = {
+	providerID: "commandcode",
+	id: "deepseek/deepseek-v4.1-flash",
+};
 
 interface FakeSession {
 	id: string;
+	parentID?: string;
 	model?: ModelRef;
 	tokens?: StepTokens;
 	time?: {
@@ -54,17 +63,20 @@ interface Fix {
 	options?: unknown;
 	models?: ModelInfo[];
 	sessions?: FakeSession[];
-	storageData?: Map<string, unknown>;
-	noStorage?: boolean;
-	storageGetFails?: boolean;
-	storageSetFails?: boolean;
-	idleHookFails?: boolean;
+	rawSessionIds?: string[];
 	compactError?: unknown;
 	switchModelError?: unknown;
-	pageSize?: number;
+	noGet?: boolean;
+	noSwitchModel?: boolean;
+	getFailure?: (call: number, input: { sessionID: string }) => unknown;
+	compactHandler?: (input: { sessionID: string }) => void | Promise<void>;
+	switchModelHandler?: (input: {
+		sessionID: string;
+		model: ModelRef;
+	}) => void | Promise<void>;
 }
 
-const flush = async (rounds = 40) => {
+const flush = async (rounds = 60) => {
 	for (let i = 0; i < rounds; i++) await Promise.resolve();
 };
 
@@ -84,19 +96,41 @@ const sessionEvent = (
 	extra: Record<string, unknown> = {},
 ): PluginEvent => ({ type, data: { sessionID, ...extra } });
 
+const stepEnded = (sessionID: string, tokens: unknown): PluginEvent => ({
+	type: "session.step.ended",
+	data: { sessionID, tokens },
+});
+
+const highTokens = (over: Partial<StepTokens> = {}): StepTokens => ({
+	input: 180_000,
+	output: 20_000,
+	...over,
+});
+
 const activeDisposers: Array<() => Promise<void>> = [];
+const cleanups: Array<() => void> = [];
 
 beforeEach(() => {
 	jest.useFakeTimers();
 	jest.setSystemTime(new Date(BASE));
-	delete (globalThis as { [IDLE_RUNTIME_KEY]?: unknown })[IDLE_RUNTIME_KEY];
+	const stateDir = mkdtempSync(join(tmpdir(), "context-watch-idle-"));
+	const previousStateHome = process.env.OPENCODE_CONTEXT_WATCH_STATE_HOME;
+	process.env.OPENCODE_CONTEXT_WATCH_STATE_HOME = stateDir;
+	cleanups.push(() => {
+		if (previousStateHome === undefined) {
+			Reflect.deleteProperty(process.env, "OPENCODE_CONTEXT_WATCH_STATE_HOME");
+		} else {
+			process.env.OPENCODE_CONTEXT_WATCH_STATE_HOME = previousStateHome;
+		}
+		rmSync(stateDir, { recursive: true, force: true });
+	});
 });
 
 afterEach(async () => {
 	for (const dispose of activeDisposers.splice(0).reverse()) {
 		await dispose();
 	}
-	delete (globalThis as { [IDLE_RUNTIME_KEY]?: unknown })[IDLE_RUNTIME_KEY];
+	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 	jest.clearAllTimers();
 	jest.useRealTimers();
 });
@@ -104,12 +138,14 @@ afterEach(async () => {
 function makeFake(fix: Fix = {}) {
 	const records = new Map<string, FakeSession>();
 	for (const session of fix.sessions ?? []) records.set(session.id, session);
-	const storageData = fix.storageData ?? new Map<string, unknown>();
+	const storageData = new Map<string, unknown>();
 	const storageCalls: Array<{ method: string; key: string }> = [];
+	const listCalls: unknown[] = [];
+	const hookNames: string[] = [];
 	const calls = {
-		compact: [] as unknown[],
+		compact: [] as Array<{ sessionID: string }>,
 		prompt: [] as unknown[],
-		switchModel: [] as unknown[],
+		switchModel: [] as Array<{ sessionID: string; model: ModelRef }>,
 		order: [] as string[],
 		get: 0,
 	};
@@ -118,55 +154,31 @@ function makeFake(fix: Fix = {}) {
 	let abortSignal: AbortSignal | undefined;
 	let contextCallbacks: Array<(event: ContextEvent) => void | Promise<void>> =
 		[];
-	let idleCallbacks: Array<(event: IdleEvent) => void | Promise<void>> = [];
 	let disposals = 0;
 	let compactError = fix.compactError;
-	let compactHandler:
-		| ((input: { sessionID: string }) => void | Promise<void>)
-		| undefined;
-	let switchModelHandler:
-		| ((input: { sessionID: string; model: ModelRef }) => void | Promise<void>)
-		| undefined;
-	let storageSetHandler:
-		| ((key: string, value: unknown) => void | Promise<void>)
-		| undefined;
+	let switchModelError = fix.switchModelError;
 
-	const storage = fix.noStorage
-		? undefined
-		: {
-				get: async (key: string) => {
-					storageCalls.push({ method: "get", key });
-					if (fix.storageGetFails) throw new Error("storage get boom");
-					const value = storageData.get(key);
-					return value === undefined
-						? undefined
-						: JSON.parse(JSON.stringify(value));
-				},
-				set: async (key: string, value: unknown) => {
-					storageCalls.push({ method: "set", key });
-					if (storageSetHandler) await storageSetHandler(key, value);
-					if (fix.storageSetFails) throw new Error("storage set boom");
-					storageData.set(key, JSON.parse(JSON.stringify(value)));
-				},
-				remove: async (key: string) => {
-					storageCalls.push({ method: "remove", key });
-					storageData.delete(key);
-				},
-			};
+	const storage = {
+		get: async (key: string) => {
+			storageCalls.push({ method: "get", key });
+			return storageData.get(key);
+		},
+		set: async (key: string, value: unknown) => {
+			storageCalls.push({ method: "set", key });
+			storageData.set(key, value);
+		},
+		remove: async (key: string) => {
+			storageCalls.push({ method: "remove", key });
+			storageData.delete(key);
+		},
+	};
 
 	const hookImpl = async (name: string, callback: unknown) => {
-		if (name === "experimental.idle" && fix.idleHookFails) {
-			throw new Error("idle hook boom");
-		}
+		hookNames.push(name);
 		if (name === "context") {
 			contextCallbacks = [
 				...contextCallbacks,
 				callback as (event: ContextEvent) => void | Promise<void>,
-			];
-		} else if (name === "experimental.idle") {
-			idleCallbacks = [
-				...idleCallbacks,
-				callback as (event: IdleEvent) => void | Promise<void>,
 			];
 		}
 		return {
@@ -176,44 +188,44 @@ function makeFake(fix: Fix = {}) {
 		};
 	};
 
+	const get = async (input: { sessionID: string }) => {
+		calls.get += 1;
+		const failure = fix.getFailure?.(calls.get, input);
+		if (failure !== undefined) throw failure;
+		const record = records.get(input.sessionID);
+		if (!record) return { data: undefined };
+		if (fix.rawSessionIds?.includes(input.sessionID)) return record;
+		return { data: record };
+	};
+
 	const session: PluginContext["session"] = {
 		hook: hookImpl as PluginContext["session"]["hook"],
-		get: async (input: { sessionID: string }) => {
-			calls.get += 1;
-			return { data: records.get(input.sessionID) };
-		},
 		list: async (input?: { cursor?: string }) => {
-			const all = [...records.values()];
-			const start = input?.cursor ? Number(input.cursor) : 0;
-			const size =
-				typeof fix.pageSize === "number" && fix.pageSize > 0
-					? fix.pageSize
-					: Math.max(1, all.length);
-			const nextIndex = start + size;
-			return {
-				data: all.slice(start, nextIndex),
-				cursor: {
-					next: nextIndex < all.length ? String(nextIndex) : undefined,
-				},
-			};
+			listCalls.push(input);
+			return { data: [...records.values()], cursor: {} };
 		},
-		switchModel: async (input: {
-			sessionID: string;
-			model: ModelRef;
-		}) => {
-			calls.switchModel.push(input);
-			calls.order.push(
-				`switchModel:${input.model.providerID}/${input.model.id}`,
-			);
-			if (switchModelHandler) await switchModelHandler(input);
-			if (fix.switchModelError !== undefined) throw fix.switchModelError;
-			const record = records.get(input.sessionID);
-			if (record) record.model = input.model;
-		},
+		...(!fix.noGet ? { get } : {}),
+		...(!fix.noSwitchModel
+			? {
+					switchModel: async (input: {
+						sessionID: string;
+						model: ModelRef;
+					}) => {
+						calls.switchModel.push(input);
+						calls.order.push(
+							`switchModel:${input.model.providerID}/${input.model.id}`,
+						);
+						if (fix.switchModelHandler) await fix.switchModelHandler(input);
+						if (switchModelError !== undefined) throw switchModelError;
+						const record = records.get(input.sessionID);
+						if (record) record.model = input.model;
+					},
+				}
+			: {}),
 		compact: async (input: { sessionID: string }) => {
 			calls.compact.push(input);
 			calls.order.push("compact");
-			if (compactHandler) await compactHandler(input);
+			if (fix.compactHandler) await fix.compactHandler(input);
 			if (compactError !== undefined) throw compactError;
 		},
 		prompt: async (input: unknown) => {
@@ -224,7 +236,7 @@ function makeFake(fix: Fix = {}) {
 
 	const ctx: PluginContext = {
 		options: fix.options,
-		...(!storage ? {} : { storage }),
+		storage,
 		model: {
 			list: async () => ({ data: fix.models ?? MODELS }),
 		},
@@ -255,12 +267,6 @@ function makeFake(fix: Fix = {}) {
 		await flush();
 	};
 
-	const idle = async (sessionID: string) => {
-		const callback = idleCallbacks.at(-1);
-		if (callback) await callback({ sessionID });
-		await flush();
-	};
-
 	const context = async (sessionID: string) => {
 		const callback = contextCallbacks.at(-1);
 		const messages: ContextMessage[] = [];
@@ -284,8 +290,9 @@ function makeFake(fix: Fix = {}) {
 		calls,
 		storageData,
 		storageCalls,
+		listCalls,
+		hookNames,
 		emit,
-		idle,
 		context,
 		advance,
 		disposals: () => disposals,
@@ -293,23 +300,8 @@ function makeFake(fix: Fix = {}) {
 		setCompactError: (error: unknown) => {
 			compactError = error;
 		},
-		setCompactHandler: (
-			handler: (input: { sessionID: string }) => void | Promise<void>,
-		) => {
-			compactHandler = handler;
-		},
-		setSwitchModelHandler: (
-			handler: (input: {
-				sessionID: string;
-				model: ModelRef;
-			}) => void | Promise<void>,
-		) => {
-			switchModelHandler = handler;
-		},
-		setStorageSetHandler: (
-			handler: (key: string, value: unknown) => void | Promise<void>,
-		) => {
-			storageSetHandler = handler;
+		setSwitchModelError: (error: unknown) => {
+			switchModelError = error;
 		},
 	};
 }
@@ -335,7 +327,8 @@ const withRecord = (
 ): FakeSession => ({
 	id,
 	model: BIG,
-	tokens: { input: 1_000, output: 100 },
+	tokens: highTokens(),
+	time: {},
 	...over,
 });
 
@@ -348,82 +341,298 @@ const recordOf = (
 	return record;
 };
 
+const schedule = async (
+	fake: { emit: (event: PluginEvent) => Promise<void> },
+	sessionID: string,
+	tokens: unknown = highTokens(),
+	eventType = "session.execution.succeeded",
+) => {
+	await fake.emit(stepEnded(sessionID, tokens));
+	await fake.emit(sessionEvent(eventType, sessionID));
+};
+
 const compactedIds = (fake: {
-	calls: { compact: unknown[] };
-}): string[] =>
-	fake.calls.compact
-		.map((call) => (call as { sessionID: string }).sessionID)
-		.sort();
+	calls: { compact: Array<{ sessionID: string }> };
+}) => fake.calls.compact.map((call) => call.sessionID).sort();
+
+describe("idle token and time helpers", () => {
+	test("sessionTokenTotal sums input, output and cache but not reasoning", () => {
+		expect(
+			sessionTokenTotal({
+				input: 100,
+				output: 20,
+				reasoning: 500,
+				cache: { read: 30, write: 40 },
+			}),
+		).toBe(190);
+		expect(IDLE_COMPACT_MIN_TOKENS).toBe(200_000);
+		expect(sessionTokenTotal(undefined)).toBe(0);
+		expect(sessionTokenTotal({} as StepTokens)).toBe(0);
+		expect(
+			sessionTokenTotal({
+				input: Number.NaN,
+				output: "nope" as unknown as number,
+				reasoning: 999,
+				cache: { read: null as unknown as number, write: 10 },
+			}),
+		).toBe(10);
+	});
+
+	test("live epoch-millisecond busy, idle, and archived semantics", () => {
+		const info = (time: SessionInfo["time"]): SessionInfo => ({ time });
+		expect(isSessionBusy(info({ idle: 2_000, busy: 1_000 }))).toBe(false);
+		expect(isSessionBusy(info({ idle: 1_000, busy: 2_000 }))).toBe(true);
+		expect(isSessionBusy(info({ busy: 2_000 }))).toBe(true);
+		expect(isSessionBusy(info({ busy: 0 }))).toBe(false);
+		expect(isSessionBusy(info({ busy: false }))).toBe(false);
+		expect(isSessionBusy(info({ idle: 9_999, busy: true }))).toBe(true);
+		expect(isSessionBusy(info({ idle: 2_000, busy: "false" }))).toBe(false);
+		expect(isSessionBusy(info({ idle: 2_000, busy: "1000" }))).toBe(false);
+		expect(isSessionBusy(info({ busy: "1700000000000" }))).toBe(true);
+		expect(isSessionArchived(info({ archived: true }))).toBe(true);
+		expect(isSessionArchived(info({ archived: 0 }))).toBe(false);
+		expect(isSessionArchived(info({ archived: 1_700_000_000_000 }))).toBe(true);
+		expect(sessionIdleTimestamp(info({ idle: 1_700_000_000_000 }))).toBe(
+			1_700_000_000_000,
+		);
+		expect(
+			sessionIdleTimestamp(info({ idle: "2026-01-01T00:00:00.000Z" })),
+		).toBe(BASE);
+		expect(sessionIdleTimestamp(info({ idle: "not-a-date" }))).toBeUndefined();
+	});
+});
 
 describe("idle auto-compaction", () => {
-	test("compacts once after the default idle timeout with no continue prompt", async () => {
+	test("startup does not sweep historical sessions, call session.list, or touch storage", async () => {
 		const fake = await start({
-			sessions: [withRecord("s1", { time: {} })],
+			sessions: [
+				withRecord("old-1", { time: { idle: BASE - 10 * MINUTE } }),
+				withRecord("old-2", { time: { idle: BASE - 60 * MINUTE } }),
+			],
 		});
-		recordOf(fake.records, "s1").time = { idle: Date.now() };
-		await fake.idle("s1");
-
-		await fake.advance(4 * MINUTE);
+		await fake.advance(10 * MINUTE);
 		expect(fake.calls.compact).toEqual([]);
-		await fake.advance(MINUTE);
-		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
+		expect(fake.listCalls).toEqual([]);
+		expect(fake.storageCalls).toEqual([]);
+		expect(fake.calls.get).toBe(0);
+	});
+
+	test("session.idle does not arm and no experimental.idle hook is registered", async () => {
+		const fake = await start({
+			sessions: [withRecord("s1", { time: { idle: BASE - MINUTE } })],
+		});
+		expect(fake.hookNames).toEqual(["context"]);
+		await fake.emit(stepEnded("s1", highTokens()));
+		await fake.emit(sessionEvent("session.idle", "s1"));
+		await fake.advance(10 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+	});
+
+	test("execution terminal events schedule only sessions at or above 200k tokens", async () => {
+		const fake = await start({
+			sessions: [
+				withRecord("high-succeeded"),
+				withRecord("high-failed"),
+				withRecord("high-interrupted"),
+				withRecord("low-succeeded"),
+				withRecord("missing-tokens"),
+			],
+		});
+		await fake.emit(stepEnded("high-succeeded", highTokens()));
+		await fake.emit(stepEnded("high-failed", highTokens()));
+		await fake.emit(stepEnded("high-interrupted", highTokens()));
+		await fake.emit(
+			stepEnded("low-succeeded", { input: 180_000, output: 19_999 }),
+		);
+		await fake.emit({
+			type: "session.step.ended",
+			data: { sessionID: "missing-tokens" },
+		});
+		await fake.emit(
+			sessionEvent("session.execution.succeeded", "high-succeeded"),
+		);
+		await fake.emit(sessionEvent("session.execution.failed", "high-failed"));
+		await fake.emit(
+			sessionEvent("session.execution.interrupted", "high-interrupted"),
+		);
+		await fake.emit(
+			sessionEvent("session.execution.succeeded", "low-succeeded"),
+		);
+		await fake.emit(
+			sessionEvent("session.execution.succeeded", "missing-tokens"),
+		);
+		await fake.advance(5 * MINUTE);
+		expect(compactedIds(fake)).toEqual([
+			"high-failed",
+			"high-interrupted",
+			"high-succeeded",
+		]);
 		expect(fake.calls.prompt).toEqual([]);
 	});
 
-	test("the experimental.idle hook and session.idle event arm idempotently", async () => {
+	test("context sum excludes reasoning and includes cache buckets at the 200k threshold", async () => {
 		const fake = await start({
-			sessions: [withRecord("s1", { time: {} })],
+			sessions: [withRecord("reasoning-only"), withRecord("exact-cache")],
 		});
-		recordOf(fake.records, "s1").time = { idle: Date.now() };
-		await fake.idle("s1");
-		await fake.advance(3 * MINUTE);
-		await fake.emit(sessionEvent("session.idle", "s1"));
-		await fake.advance(2 * MINUTE);
+		await fake.emit(
+			stepEnded("reasoning-only", {
+				input: 100_000,
+				output: 20_000,
+				reasoning: 100_000,
+				cache: { read: 20_000, write: 10_000 },
+			}),
+		);
+		await fake.emit(
+			stepEnded("exact-cache", {
+				input: 140_000,
+				output: 20_000,
+				reasoning: 0,
+				cache: { read: 30_000, write: 10_000 },
+			}),
+		);
+		await fake.emit(
+			sessionEvent("session.execution.succeeded", "reasoning-only"),
+		);
+		await fake.emit(sessionEvent("session.execution.succeeded", "exact-cache"));
+		await fake.advance(5 * MINUTE);
+		expect(compactedIds(fake)).toEqual(["exact-cache"]);
+	});
+
+	test("a step.ended while compacting is ignored and the next turn can schedule again", async () => {
+		const fake = await start({ sessions: [withRecord("s1")] });
+		await fake.emit(sessionEvent("session.compaction.started", "s1"));
+		await fake.emit(stepEnded("s1", highTokens()));
+		await fake.emit(sessionEvent("session.compaction.ended", "s1"));
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		await fake.advance(5 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+
+		await schedule(fake, "s1");
+		await fake.advance(5 * MINUTE);
 		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
 	});
 
-	test("session.idle events arm when the experimental.idle hook is unavailable", async () => {
+	test("malformed and missing step payloads or tokens are safe", async () => {
 		const error = spyOn(console, "error").mockImplementation(() => {});
 		try {
-			const fake = await start({
-				sessions: [withRecord("s1", { time: {} })],
-				idleHookFails: true,
+			const fake = await start({ sessions: [withRecord("s1")] });
+			await fake.emit({ type: "session.step.ended" });
+			await fake.emit({ type: "session.step.ended", data: null });
+			await fake.emit({
+				type: "session.step.ended",
+				data: { sessionID: "s1" },
 			});
-			recordOf(fake.records, "s1").time = { idle: Date.now() };
-			await fake.emit(sessionEvent("session.idle", "s1"));
+			await fake.emit(stepEnded("s1", null));
+			await fake.emit(stepEnded("s1", { input: "x", output: Number.NaN }));
+			await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+			await fake.advance(10 * MINUTE);
+			expect(fake.calls.compact).toEqual([]);
+			expect(error).not.toHaveBeenCalled();
+
+			await schedule(fake, "s1");
 			await fake.advance(5 * MINUTE);
 			expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
-			expect(
-				error.mock.calls
-					.map((call) => String(call[0]))
-					.some((message) => message.includes("experimental.idle hook")),
-			).toBe(true);
 		} finally {
 			error.mockRestore();
 		}
 	});
 
-	test("activity cancels the pending timer for every activity source", async () => {
+	test("per-model override wins over the default timeout", async () => {
+		const fake = await start({
+			options: {
+				idleCompactMinutes: 5,
+				idleCompactByModel: { "acme/fast": 1 },
+			},
+			sessions: [
+				withRecord("fast", { model: FAST }),
+				withRecord("big", { model: BIG }),
+			],
+		});
+		await schedule(fake, "fast");
+		await schedule(fake, "big");
+		await fake.advance(MINUTE);
+		expect(fake.calls.compact).toEqual([{ sessionID: "fast" }]);
+		await fake.advance(4 * MINUTE);
+		expect(fake.calls.compact).toEqual([
+			{ sessionID: "fast" },
+			{ sessionID: "big" },
+		]);
+	});
+
+	test("global 0 with a deepseek override 55 schedules only deepseek at 55 minutes", async () => {
+		const fake = await start({
+			options: {
+				idleCompactMinutes: 0,
+				idleCompactByModel: {
+					"commandcode/deepseek/deepseek-v4.1-flash": 55,
+				},
+			},
+			sessions: [
+				withRecord("deep", { model: DEEPSEEK }),
+				withRecord("other", { model: BIG }),
+			],
+		});
+		await schedule(fake, "deep");
+		await schedule(fake, "other");
+		await fake.advance(54 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+		await fake.advance(MINUTE);
+		expect(fake.calls.compact).toEqual([{ sessionID: "deep" }]);
+		await fake.advance(60 * MINUTE);
+		expect(fake.calls.compact).toEqual([{ sessionID: "deep" }]);
+	});
+
+	test("0 disables the default and a per-model 0 disables only that model", async () => {
+		const off = await start({
+			options: { idleCompactMinutes: 0 },
+			sessions: [withRecord("s1")],
+		});
+		await schedule(off, "s1");
+		await off.advance(10 * MINUTE);
+		expect(off.calls.compact).toEqual([]);
+		await off.dispose();
+
+		const overridden = await start({
+			options: {
+				idleCompactMinutes: 5,
+				idleCompactByModel: { "acme/fast": 0 },
+			},
+			sessions: [
+				withRecord("fast", { model: FAST }),
+				withRecord("big", { model: BIG }),
+			],
+		});
+		await schedule(overridden, "fast");
+		await schedule(overridden, "big");
+		await overridden.advance(6 * MINUTE);
+		expect(overridden.calls.compact).toEqual([{ sessionID: "big" }]);
+	});
+
+	test("execution.started, inbox.enqueued, busy status, and context hook cancel pending timers", async () => {
 		const sessions = [
-			"status-busy",
-			"status-retry",
 			"exec-start",
 			"inbox-enqueued",
-			"inbox-delivered",
-			"step-started",
-			"step-ended",
+			"status-busy",
+			"status-retry",
 			"context-hook",
 			"control",
 		];
 		const fake = await start({
-			sessions: sessions.map((id) => withRecord(id, { time: {} })),
+			sessions: sessions.map((id) => withRecord(id)),
 		});
-		for (const id of sessions) {
-			recordOf(fake.records, id).time = { idle: Date.now() };
-			await fake.idle(id);
-		}
+		for (const id of sessions) await schedule(fake, id);
 		await fake.advance(2 * MINUTE);
 		const activity: Array<[string, () => Promise<unknown>]> = [
+			[
+				"exec-start",
+				() =>
+					fake.emit(sessionEvent("session.execution.started", "exec-start")),
+			],
+			[
+				"inbox-enqueued",
+				() =>
+					fake.emit(sessionEvent("session.inbox.enqueued", "inbox-enqueued")),
+			],
 			[
 				"status-busy",
 				() =>
@@ -442,224 +651,107 @@ describe("idle auto-compaction", () => {
 						}),
 					),
 			],
-			[
-				"exec-start",
-				() =>
-					fake.emit(sessionEvent("session.execution.started", "exec-start")),
-			],
-			[
-				"inbox-enqueued",
-				() =>
-					fake.emit(sessionEvent("session.inbox.enqueued", "inbox-enqueued")),
-			],
-			[
-				"inbox-delivered",
-				() =>
-					fake.emit(sessionEvent("session.inbox.delivered", "inbox-delivered")),
-			],
-			[
-				"step-started",
-				() => fake.emit(sessionEvent("session.step.started", "step-started")),
-			],
-			[
-				"step-ended",
-				() => fake.emit(sessionEvent("session.step.ended", "step-ended")),
-			],
 			["context-hook", () => fake.context("context-hook")],
 		];
-		for (const [id, trigger] of activity) {
-			await trigger();
-			// A real activity event is followed by the session no longer being idle.
-			recordOf(fake.records, id).time = {};
-		}
-
+		for (const [, trigger] of activity) await trigger();
 		await fake.advance(3 * MINUTE);
 		expect(fake.calls.compact).toEqual([{ sessionID: "control" }]);
 	});
 
-	test("idle compaction is once per idle period and a new idle timestamp re-arms", async () => {
-		const fake = await start({
-			sessions: [withRecord("s1", { time: {} })],
-		});
-		const firstIdle = Date.now();
-		recordOf(fake.records, "s1").time = { idle: firstIdle };
-		await fake.idle("s1");
-		await fake.advance(5 * MINUTE);
-		expect(fake.calls.compact).toHaveLength(1);
-
-		await fake.emit(sessionEvent("session.idle", "s1"));
-		await fake.idle("s1");
-		await fake.advance(5 * MINUTE);
-		expect(fake.calls.compact).toHaveLength(1);
-
-		await fake.emit(sessionEvent("session.step.started", "s1"));
-		const secondIdle = Date.now();
-		recordOf(fake.records, "s1").time = { idle: secondIdle };
-		await fake.emit(sessionEvent("session.idle", "s1"));
-		await fake.advance(5 * MINUTE);
-		expect(fake.calls.compact).toHaveLength(2);
-	});
-
-	test("per-model override wins over the default timeout", async () => {
-		const fake = await start({
-			options: {
-				idleCompactMinutes: 5,
-				idleCompactByModel: { "acme/fast": 1 },
-			},
-			sessions: [
-				withRecord("fast", { model: FAST, time: {} }),
-				withRecord("big", { model: BIG, time: {} }),
-			],
-		});
-		for (const id of ["fast", "big"]) {
-			recordOf(fake.records, id).time = { idle: Date.now() };
-			await fake.idle(id);
-		}
-		await fake.advance(MINUTE);
-		expect(fake.calls.compact).toEqual([{ sessionID: "fast" }]);
-		await fake.advance(4 * MINUTE);
-		expect(fake.calls.compact).toEqual([
-			{ sessionID: "fast" },
-			{ sessionID: "big" },
-		]);
-	});
-
-	test("0 disables the default and a per-model 0 disables only that model", async () => {
-		const off = await start({
-			options: { idleCompactMinutes: 0 },
-			sessions: [withRecord("s1", { time: {} })],
-		});
-		recordOf(off.records, "s1").time = { idle: Date.now() };
-		await off.idle("s1");
-		await off.advance(10 * MINUTE);
-		expect(off.calls.compact).toEqual([]);
-		await off.dispose();
-
-		const overridden = await start({
-			options: {
-				idleCompactMinutes: 5,
-				idleCompactByModel: { "acme/fast": 0 },
-			},
-			sessions: [
-				withRecord("fast", { model: FAST, time: {} }),
-				withRecord("big", { model: BIG, time: {} }),
-			],
-		});
-		for (const id of ["fast", "big"]) {
-			recordOf(overridden.records, id).time = { idle: Date.now() };
-			await overridden.idle(id);
-		}
-		await overridden.advance(6 * MINUTE);
-		expect(overridden.calls.compact).toEqual([{ sessionID: "big" }]);
-	});
-
-	test("reload sweep re-arms from time.idle, fires elapsed sessions, paginates, and skips watermarked ones", async () => {
-		const watermarkStamp = BASE - 10 * MINUTE;
-		const storageData = new Map<string, unknown>([
-			[IDLE_WATERMARK_KEY, { s3: watermarkStamp }],
-		]);
-		const fake = await start({
-			storageData,
-			pageSize: 1,
-			sessions: [
-				withRecord("s1", { time: { idle: BASE - 4 * MINUTE } }),
-				withRecord("s2", { time: { idle: BASE - 6 * MINUTE } }),
-				withRecord("s3", { time: { idle: watermarkStamp } }),
-			],
-		});
-		// Elapsed sessions compact during the startup sweep.
-		expect(fake.calls.compact).toEqual([{ sessionID: "s2" }]);
-		// Watermarked s3 is skipped even though its idle timestamp is old.
-		await fake.advance(59_000);
-		expect(fake.calls.compact).toEqual([{ sessionID: "s2" }]);
-		await fake.advance(1_000);
-		expect(fake.calls.compact).toEqual([
-			{ sessionID: "s2" },
-			{ sessionID: "s1" },
-		]);
-		await fake.advance(10 * MINUTE);
-		expect(
-			fake.calls.compact.some(
-				(c) => (c as { sessionID: string }).sessionID === "s3",
-			),
-		).toBe(false);
-	});
-
-	test("a persisted watermark prevents a duplicate compaction across reload", async () => {
-		const storageData = new Map<string, unknown>();
-		const first = await start({
-			storageData,
-			sessions: [withRecord("s1", { time: {} })],
-		});
-		const stamp = Date.now();
-		recordOf(first.records, "s1").time = { idle: stamp };
-		await first.idle("s1");
-		await first.advance(5 * MINUTE);
-		expect(first.calls.compact).toHaveLength(1);
-		expect(storageData.get(IDLE_WATERMARK_KEY)).toEqual({ s1: stamp });
-		await first.dispose();
-
-		const second = await start({
-			storageData,
-			sessions: [withRecord("s1", { time: { idle: stamp } })],
-		});
-		await second.advance(10 * MINUTE);
-		expect(second.calls.compact).toEqual([]);
-		await second.emit(sessionEvent("session.idle", "s1"));
-		await second.advance(5 * MINUTE);
-		expect(second.calls.compact).toEqual([]);
-	});
-
-	test("skips empty sessions and busy or archived sessions at fire time", async () => {
+	test("subagent sessions are skipped by default for both parentID response shapes", async () => {
 		const fake = await start({
 			sessions: [
-				withRecord("missing", { tokens: undefined, time: {} }),
-				withRecord("zero", { tokens: { input: 0, output: 0 }, time: {} }),
-				withRecord("busy", { time: {} }),
-				withRecord("archived", { time: {} }),
-				withRecord("live", { time: {} }),
+				withRecord("subagent-top", { parentID: "parent-1" }),
+				withRecord("subagent-wrapped", { parentID: "parent-1" }),
+				withRecord("normal"),
 			],
+			rawSessionIds: ["subagent-top"],
 		});
-		for (const id of ["missing", "zero", "busy", "archived", "live"]) {
-			recordOf(fake.records, id).time = { idle: Date.now() };
-			await fake.idle(id);
-		}
-		recordOf(fake.records, "busy").time = {
-			idle: recordOf(fake.records, "busy").time?.idle,
-			busy: true,
-		};
-		recordOf(fake.records, "archived").time = {
-			idle: recordOf(fake.records, "archived").time?.idle,
-			archived: 123,
-		};
+		await schedule(fake, "subagent-top");
+		await schedule(fake, "subagent-wrapped");
+		await schedule(fake, "normal");
 		await fake.advance(5 * MINUTE);
-		expect(fake.calls.compact).toEqual([{ sessionID: "live" }]);
+		expect(compactedIds(fake)).toEqual(["normal"]);
 	});
 
-	test("skips a session already compacting and covers its idle period with a watermark", async () => {
+	test("idleCompactSubagents true permits subagent compaction", async () => {
 		const fake = await start({
-			sessions: [withRecord("s1", { time: {} })],
+			options: { idleCompactMinutes: 5, idleCompactSubagents: true },
+			sessions: [withRecord("subagent", { parentID: "parent-1" })],
 		});
-		const stamp = Date.now();
-		recordOf(fake.records, "s1").time = { idle: stamp };
-		await fake.idle("s1");
+		await schedule(fake, "subagent");
+		await fake.advance(5 * MINUTE);
+		expect(fake.calls.compact).toEqual([{ sessionID: "subagent" }]);
+	});
+
+	test("the live idleCompactSubagents toggle is read at timer fire", async () => {
+		const fake = await start({
+			options: { idleCompactMinutes: 5, idleCompactSubagents: false },
+			sessions: [withRecord("subagent", { parentID: "parent-1" })],
+		});
+		await schedule(fake, "subagent");
+		await fake.advance(2 * MINUTE);
+		expect(writeSetting("idleCompactSubagents", true)).toEqual({ ok: true });
 		await fake.advance(3 * MINUTE);
-		await fake.emit(sessionEvent("session.compaction.started", "s1"));
-		await fake.advance(5 * MINUTE);
-		expect(fake.calls.compact).toEqual([]);
-		expect(fake.storageData.get(IDLE_WATERMARK_KEY)).toEqual({ s1: stamp });
+		expect(fake.calls.compact).toEqual([{ sessionID: "subagent" }]);
 	});
 
-	test("a failed compaction logs once, waits for the next idle, and does not retry", async () => {
+	test("timer fire skips missing, busy, archived, or now-below-threshold sessions", async () => {
+		const fake = await start({
+			sessions: [
+				withRecord("busy"),
+				withRecord("archived"),
+				withRecord("lowered"),
+				withRecord("live"),
+			],
+		});
+		await schedule(fake, "missing");
+		await schedule(fake, "busy");
+		await schedule(fake, "archived");
+		await schedule(fake, "lowered");
+		await schedule(fake, "live");
+		await fake.emit(stepEnded("lowered", { input: 100_000 }));
+		recordOf(fake.records, "busy").time = { busy: BASE };
+		recordOf(fake.records, "archived").time = { archived: 123 };
+		await fake.advance(5 * MINUTE);
+		expect(compactedIds(fake)).toEqual(["live"]);
+	});
+
+	test("session deleted, compaction started, ended, and failed clear pending timers and context", async () => {
+		const fake = await start({
+			sessions: [
+				withRecord("deleted"),
+				withRecord("started"),
+				withRecord("ended"),
+				withRecord("failed"),
+			],
+		});
+		await schedule(fake, "deleted");
+		await schedule(fake, "started");
+		await fake.emit(sessionEvent("session.deleted", "deleted"));
+		await fake.emit(sessionEvent("session.compaction.started", "started"));
+		await fake.emit(sessionEvent("session.execution.succeeded", "started"));
+
+		await schedule(fake, "ended");
+		await fake.emit(sessionEvent("session.compaction.ended", "ended"));
+		await fake.emit(sessionEvent("session.execution.succeeded", "ended"));
+
+		await schedule(fake, "failed");
+		await fake.emit(sessionEvent("session.compaction.failed", "failed"));
+		await fake.emit(sessionEvent("session.execution.succeeded", "failed"));
+
+		await fake.advance(10 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+	});
+
+	test("a failed compaction does not retry until a new step and turn", async () => {
 		const error = spyOn(console, "error").mockImplementation(() => {});
 		try {
 			const fake = await start({
 				compactError: new Error("admission boom"),
-				sessions: [withRecord("s1", { time: {} })],
+				sessions: [withRecord("s1")],
 			});
-			const stamp = Date.now();
-			recordOf(fake.records, "s1").time = { idle: stamp };
-			await fake.idle("s1");
+			await schedule(fake, "s1");
 			await fake.advance(5 * MINUTE);
 			expect(fake.calls.compact).toHaveLength(1);
 			expect(
@@ -667,40 +759,50 @@ describe("idle auto-compaction", () => {
 					.map((call) => String(call[0]))
 					.some((message) => message.includes("idle compaction failed")),
 			).toBe(true);
-			expect(fake.storageData.get(IDLE_WATERMARK_KEY)).toEqual({ s1: stamp });
 
 			fake.setCompactError(undefined);
 			await fake.advance(15 * MINUTE);
+			await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+			await fake.advance(10 * MINUTE);
 			expect(fake.calls.compact).toHaveLength(1);
 
-			await fake.emit(sessionEvent("session.step.started", "s1"));
-			const nextStamp = Date.now();
-			recordOf(fake.records, "s1").time = { idle: nextStamp };
-			await fake.emit(sessionEvent("session.idle", "s1"));
+			await schedule(fake, "s1");
 			await fake.advance(5 * MINUTE);
 			expect(fake.calls.compact).toHaveLength(2);
+			expect(fake.calls.prompt).toEqual([]);
 		} finally {
 			error.mockRestore();
 		}
 	});
 
-	test("idle compaction with compactModel switches, restores on ended and failed, and never posts continue", async () => {
+	test("a session.compaction.failed event clears context and does not retry until the next turn", async () => {
+		const fake = await start({ sessions: [withRecord("s1")] });
+		await schedule(fake, "s1");
+		await fake.advance(5 * MINUTE);
+		expect(fake.calls.compact).toHaveLength(1);
+		await fake.emit(sessionEvent("session.compaction.failed", "s1"));
+		await fake.advance(10 * MINUTE);
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		await fake.advance(10 * MINUTE);
+		expect(fake.calls.compact).toHaveLength(1);
+
+		await schedule(fake, "s1");
+		await fake.advance(5 * MINUTE);
+		expect(fake.calls.compact).toHaveLength(2);
+	});
+
+	test("compactModel switches, restores on ended and failed, and never posts continue", async () => {
 		const fake = await start({
 			options: { compactModel: FAST },
 			sessions: [
-				withRecord("ended", { model: BIG, time: {} }),
-				withRecord("failed", { model: BIG, time: {} }),
+				withRecord("ended", { model: BIG }),
+				withRecord("failed", { model: BIG }),
 			],
 		});
-		for (const id of ["ended", "failed"]) {
-			recordOf(fake.records, id).time = { idle: Date.now() };
-			await fake.idle(id);
-		}
+		await schedule(fake, "ended");
+		await schedule(fake, "failed");
 		await fake.advance(5 * MINUTE);
-		expect(fake.calls.compact).toEqual([
-			{ sessionID: "ended" },
-			{ sessionID: "failed" },
-		]);
+		expect(compactedIds(fake)).toEqual(["ended", "failed"]);
 		expect(fake.calls.switchModel).toEqual([
 			{ sessionID: "ended", model: FAST },
 			{ sessionID: "failed", model: FAST },
@@ -725,10 +827,9 @@ describe("idle auto-compaction", () => {
 			const fake = await start({
 				options: { compactModel: FAST },
 				compactError: conflict,
-				sessions: [withRecord("s1", { model: BIG, time: {} })],
+				sessions: [withRecord("s1", { model: BIG })],
 			});
-			recordOf(fake.records, "s1").time = { idle: Date.now() };
-			await fake.idle("s1");
+			await schedule(fake, "s1");
 			await fake.advance(5 * MINUTE);
 			expect(fake.calls.switchModel).toEqual([
 				{ sessionID: "s1", model: FAST },
@@ -749,235 +850,15 @@ describe("idle auto-compaction", () => {
 		}
 	});
 
-	test("session deletion clears the timer and prunes the watermark", async () => {
-		const fake = await start({
-			sessions: [
-				withRecord("pending", { time: {} }),
-				withRecord("done", { time: {} }),
-			],
-		});
-		for (const id of ["pending", "done"]) {
-			recordOf(fake.records, id).time = { idle: Date.now() };
-			await fake.idle(id);
-		}
-		await fake.advance(2 * MINUTE);
-		fake.records.delete("pending");
-		await fake.emit(sessionEvent("session.deleted", "pending"));
-		await fake.advance(3 * MINUTE);
-		expect(fake.calls.compact).toEqual([{ sessionID: "done" }]);
-		expect(fake.storageData.get(IDLE_WATERMARK_KEY)).toEqual({
-			done: recordOf(fake.records, "done").time?.idle,
-		});
-		fake.records.delete("done");
-		await fake.emit(sessionEvent("session.deleted", "done"));
-		expect(fake.storageData.has(IDLE_WATERMARK_KEY)).toBe(false);
-	});
-
-	test("missing storage keeps watermarks in memory and logs once", async () => {
-		const error = spyOn(console, "error").mockImplementation(() => {});
-		try {
-			const fake = await start({
-				noStorage: true,
-				sessions: [withRecord("s1", { time: {} })],
-			});
-			const stamp = Date.now();
-			recordOf(fake.records, "s1").time = { idle: stamp };
-			await fake.idle("s1");
-			await fake.advance(5 * MINUTE);
-			expect(fake.calls.compact).toHaveLength(1);
-			await fake.emit(sessionEvent("session.idle", "s1"));
-			await fake.advance(5 * MINUTE);
-			expect(fake.calls.compact).toHaveLength(1);
-			await fake.emit(sessionEvent("session.step.started", "s1"));
-			recordOf(fake.records, "s1").time = { idle: Date.now() };
-			await fake.emit(sessionEvent("session.idle", "s1"));
-			await fake.advance(5 * MINUTE);
-			expect(fake.calls.compact).toHaveLength(2);
-			expect(
-				error.mock.calls
-					.map((call) => String(call[0]))
-					.filter((message) => message.includes("watermark storage")),
-			).toHaveLength(1);
-		} finally {
-			error.mockRestore();
-		}
-	});
-
-	test("cleanup clears idle timers", async () => {
-		const fake = await start({
-			sessions: [withRecord("s1", { time: {} })],
-		});
-		recordOf(fake.records, "s1").time = { idle: Date.now() };
-		await fake.idle("s1");
-		await fake.dispose();
-		await fake.advance(10 * MINUTE);
-		expect(fake.calls.compact).toEqual([]);
-	});
-
-	test("live epoch-millisecond busy, idle, and archived semantics", () => {
-		const info = (time: SessionInfo["time"]): SessionInfo => ({ time });
-		expect(isSessionBusy(info({ idle: 2_000, busy: 1_000 }))).toBe(false);
-		expect(isSessionBusy(info({ idle: 1_000, busy: 2_000 }))).toBe(true);
-		expect(isSessionBusy(info({ busy: 2_000 }))).toBe(true);
-		expect(isSessionBusy(info({ busy: 0 }))).toBe(false);
-		expect(isSessionBusy(info({ busy: false }))).toBe(false);
-		expect(isSessionBusy(info({ idle: 9_999, busy: true }))).toBe(true);
-		expect(isSessionBusy(info({ idle: 2_000, busy: "false" }))).toBe(false);
-		expect(isSessionBusy(info({ idle: 2_000, busy: "1000" }))).toBe(false);
-		expect(isSessionBusy(info({ busy: "1700000000000" }))).toBe(true);
-		expect(isSessionArchived(info({ archived: true }))).toBe(true);
-		expect(isSessionArchived(info({ archived: 0 }))).toBe(false);
-		expect(isSessionArchived(info({ archived: 1_700_000_000_000 }))).toBe(true);
-		expect(sessionIdleTimestamp(info({ idle: 1_700_000_000_000 }))).toBe(
-			1_700_000_000_000,
-		);
-		expect(sessionIdleTimestamp(info({ idle: "1700000000000" }))).toBe(
-			1_700_000_000_000,
-		);
-		expect(
-			sessionIdleTimestamp(info({ idle: "2026-01-01T00:00:00.000Z" })),
-		).toBe(BASE);
-		expect(sessionIdleTimestamp(info({ idle: "not-a-date" }))).toBeUndefined();
-	});
-
-	test("live epoch-ms time fields arm idle sessions and reject busy ones", async () => {
-		const fake = await start({
-			sessions: [
-				withRecord("idle-ts", { time: {} }),
-				withRecord("busy-ts", { time: {} }),
-				withRecord("new-busy", { time: {} }),
-				withRecord("bool-idle", { time: {} }),
-				withRecord("bool-busy", { time: {} }),
-				withRecord("early-busy", { time: {} }),
-			],
-		});
-		recordOf(fake.records, "idle-ts").time = {
-			idle: BASE,
-			busy: BASE - 1_000,
-		};
-		recordOf(fake.records, "busy-ts").time = {
-			idle: BASE - 1_000,
-			busy: BASE,
-		};
-		recordOf(fake.records, "new-busy").time = { busy: BASE };
-		recordOf(fake.records, "bool-idle").time = { idle: BASE, busy: false };
-		recordOf(fake.records, "bool-busy").time = { idle: BASE, busy: true };
-		recordOf(fake.records, "early-busy").time = {
-			idle: BASE,
-			busy: BASE - 1_000,
-		};
-		for (const id of [
-			"idle-ts",
-			"busy-ts",
-			"new-busy",
-			"bool-idle",
-			"bool-busy",
-			"early-busy",
-		]) {
-			await fake.idle(id);
-		}
-		recordOf(fake.records, "early-busy").time = {
-			idle: BASE,
-			busy: BASE + 1_000,
-		};
-		await fake.advance(5 * MINUTE);
-		expect(compactedIds(fake)).toEqual(["bool-idle", "idle-ts"]);
-	});
-
-	test("live idle transition arms from now despite stale time.idle and old watermark", async () => {
-		const oldStamp = BASE - 100 * MINUTE;
-		const storageData = new Map<string, unknown>([
-			[IDLE_WATERMARK_KEY, { s1: oldStamp, s2: oldStamp }],
-		]);
-		const fake = await start({
-			storageData,
-			sessions: [
-				withRecord("s1", { time: { idle: oldStamp } }),
-				withRecord("s2", { time: { idle: oldStamp } }),
-			],
-		});
-		await fake.emit(sessionEvent("session.step.started", "s1"));
-		await fake.emit(sessionEvent("session.step.started", "s2"));
-		await fake.emit(sessionEvent("session.idle", "s1"));
-		await fake.emit(sessionEvent("session.idle", "s2"));
-		await fake.advance(4 * MINUTE);
-		expect(fake.calls.compact).toEqual([]);
-		recordOf(fake.records, "s1").time = { idle: Date.now() };
-		await fake.advance(MINUTE);
-		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
-	});
-
-	test("a sweep-armed timer rejects a vanished idle marker", async () => {
-		const fake = await start({
-			sessions: [withRecord("s1", { time: { idle: BASE - 4 * MINUTE } })],
-		});
-		recordOf(fake.records, "s1").time = {};
-		await fake.advance(MINUTE);
-		expect(fake.calls.compact).toEqual([]);
-		expect(fake.storageData.has(IDLE_WATERMARK_KEY)).toBe(false);
-	});
-
-	test("the watermark and synthetic marker prevent duplicate compactions", async () => {
-		const fake = await start({
-			sessions: [
-				withRecord("server-stamp", { time: {} }),
-				withRecord("no-stamp", { time: {} }),
-			],
-		});
-		const stamp = Date.now();
-		recordOf(fake.records, "server-stamp").time = { idle: stamp };
-		await fake.idle("server-stamp");
-		await fake.idle("no-stamp");
-		await fake.advance(5 * MINUTE);
-		expect(compactedIds(fake)).toEqual(["no-stamp", "server-stamp"]);
-
-		await fake.emit(sessionEvent("session.idle", "server-stamp"));
-		await fake.advance(5 * MINUTE);
-		expect(compactedIds(fake)).toEqual(["no-stamp", "server-stamp"]);
-
-		await fake.idle("no-stamp");
-		await fake.emit(sessionEvent("session.idle", "no-stamp"));
-		await fake.advance(5 * MINUTE);
-		expect(compactedIds(fake)).toEqual(["no-stamp", "server-stamp"]);
-		expect(fake.storageData.get(IDLE_WATERMARK_KEY)).toEqual({
-			"server-stamp": stamp,
-			"no-stamp": -1,
-		});
-	});
-
-	test("empty sessions write a watermark and are not retried by sweeps", async () => {
-		const fake = await start({
-			sessions: [withRecord("s1", { tokens: { input: 0 }, time: {} })],
-		});
-		const stamp = Date.now();
-		recordOf(fake.records, "s1").time = { idle: stamp };
-		await fake.idle("s1");
-		await fake.advance(5 * MINUTE);
-		expect(fake.calls.compact).toEqual([]);
-		expect(fake.storageData.get(IDLE_WATERMARK_KEY)).toEqual({ s1: stamp });
-		const getsAfterFire = fake.calls.get;
-		const setsAfterFire = fake.storageCalls.filter(
-			(call) => call.method === "set",
-		).length;
-		await fake.advance(10 * MINUTE);
-		expect(fake.calls.compact).toEqual([]);
-		expect(fake.calls.get).toBe(getsAfterFire);
-		expect(
-			fake.storageCalls.filter((call) => call.method === "set").length,
-		).toBe(setsAfterFire);
-	});
-
-	test("a compact model switch failure logs, skips compaction, and waits for the next idle", async () => {
+	test("a compact model switch failure logs, skips compaction, and waits for the next turn", async () => {
 		const error = spyOn(console, "error").mockImplementation(() => {});
 		try {
 			const fake = await start({
 				options: { compactModel: FAST },
 				switchModelError: new Error("switch boom"),
-				sessions: [withRecord("s1", { model: BIG, time: {} })],
+				sessions: [withRecord("s1", { model: BIG })],
 			});
-			const stamp = Date.now();
-			recordOf(fake.records, "s1").time = { idle: stamp };
-			await fake.idle("s1");
+			await schedule(fake, "s1");
 			await fake.advance(5 * MINUTE);
 			expect(fake.calls.switchModel).toEqual([
 				{ sessionID: "s1", model: FAST },
@@ -985,106 +866,44 @@ describe("idle auto-compaction", () => {
 			expect(fake.calls.compact).toEqual([]);
 			expect(fake.calls.prompt).toEqual([]);
 			expect(recordOf(fake.records, "s1").model).toEqual(BIG);
-			expect(fake.storageData.get(IDLE_WATERMARK_KEY)).toEqual({
-				s1: stamp,
-			});
 			expect(
 				error.mock.calls
 					.map((call) => String(call[0]))
 					.some((message) => message.includes("switch failed")),
 			).toBe(true);
 			await fake.advance(10 * MINUTE);
-			expect(fake.calls.compact).toEqual([]);
 			expect(fake.calls.switchModel).toHaveLength(1);
+			expect(fake.calls.compact).toEqual([]);
 		} finally {
 			error.mockRestore();
 		}
 	});
 
-	test("storage read and write failures log once and keep in-memory watermarks", async () => {
-		const error = spyOn(console, "error").mockImplementation(() => {});
-		try {
-			const readFailed = await start({
-				storageGetFails: true,
-				sessions: [withRecord("s1", { time: { idle: BASE - 4 * MINUTE } })],
-			});
-			await readFailed.advance(MINUTE);
-			expect(readFailed.calls.compact).toEqual([{ sessionID: "s1" }]);
-			expect(
-				error.mock.calls
-					.map((call) => String(call[0]))
-					.filter((message) => message.includes("watermark storage")),
-			).toHaveLength(1);
-			await readFailed.dispose();
-
-			const setFailed = await start({
-				storageSetFails: true,
-				sessions: [withRecord("s1", { time: {} })],
-			});
-			recordOf(setFailed.records, "s1").time = { idle: Date.now() };
-			await setFailed.idle("s1");
-			await setFailed.advance(5 * MINUTE);
-			expect(setFailed.calls.compact).toHaveLength(1);
-			expect(
-				setFailed.storageCalls.filter((call) => call.method === "set"),
-			).toHaveLength(1);
-			await setFailed.emit(sessionEvent("session.idle", "s1"));
-			await setFailed.advance(5 * MINUTE);
-			expect(setFailed.calls.compact).toHaveLength(1);
-			await setFailed.emit(sessionEvent("session.step.started", "s1"));
-			recordOf(setFailed.records, "s1").time = { idle: Date.now() };
-			await setFailed.emit(sessionEvent("session.idle", "s1"));
-			await setFailed.advance(5 * MINUTE);
-			expect(setFailed.calls.compact).toHaveLength(2);
-			expect(
-				setFailed.storageCalls.filter((call) => call.method === "set"),
-			).toHaveLength(1);
-			expect(
-				error.mock.calls
-					.map((call) => String(call[0]))
-					.filter((message) => message.includes("watermark storage")),
-			).toHaveLength(2);
-		} finally {
-			error.mockRestore();
-		}
-	});
-
-	test("malformed stored watermarks are ignored", async () => {
-		const storageData = new Map<string, unknown>([
-			[IDLE_WATERMARK_KEY, { good: BASE, bad: "nope", empty: null, list: [1] }],
-		]);
-		const fake = await start({
-			storageData,
-			sessions: [
-				withRecord("good", { time: { idle: BASE } }),
-				withRecord("bad", { time: { idle: BASE - 6 * MINUTE } }),
-			],
-		});
-		expect(fake.calls.compact).toEqual([{ sessionID: "bad" }]);
+	test("cleanup clears pending timers and state", async () => {
+		const fake = await start({ sessions: [withRecord("s1")] });
+		await schedule(fake, "s1");
 		await fake.dispose();
-
-		const second = await start({
-			storageData: new Map([[IDLE_WATERMARK_KEY, [1, 2]]]),
-			sessions: [withRecord("s2", { time: { idle: BASE - 6 * MINUTE } })],
-		});
-		expect(second.calls.compact).toEqual([{ sessionID: "s2" }]);
+		await fake.advance(10 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+		expect(fake.storageCalls).toEqual([]);
+		expect(fake.listCalls).toEqual([]);
+		expect(fake.hookNames).toEqual(["context"]);
 	});
 
-	test("cleanup during a switch restores the model and does not compact", async () => {
+	test("cleanup during an in-flight switch restores the model and does not compact", async () => {
 		const entered = deferred();
 		const gate = deferred();
 		const fake = await start({
 			options: { compactModel: FAST },
-			sessions: [withRecord("s1", { model: BIG, time: {} })],
+			sessions: [withRecord("s1", { model: BIG })],
+			switchModelHandler: async (input) => {
+				if (input.model.id === FAST.id) {
+					entered.resolve();
+					await gate.promise;
+				}
+			},
 		});
-		fake.setSwitchModelHandler(async (input) => {
-			if (input.model.id === FAST.id) {
-				entered.resolve();
-				await gate.promise;
-			}
-		});
-		recordOf(fake.records, "s1").time = { idle: Date.now() };
-		await fake.idle("s1");
+		await schedule(fake, "s1");
 		await fake.advance(5 * MINUTE);
 		await entered.promise;
 		await fake.dispose();
@@ -1097,8 +916,6 @@ describe("idle auto-compaction", () => {
 		]);
 		expect(recordOf(fake.records, "s1").model).toEqual(BIG);
 		expect(fake.calls.prompt).toEqual([]);
-		await fake.advance(10 * MINUTE);
-		expect(fake.calls.compact).toEqual([]);
 	});
 
 	test("cleanup during compact handles the pending override and never queues continue", async () => {
@@ -1106,14 +923,13 @@ describe("idle auto-compaction", () => {
 		const gate = deferred();
 		const fake = await start({
 			options: { compactModel: FAST },
-			sessions: [withRecord("s1", { model: BIG, time: {} })],
+			sessions: [withRecord("s1", { model: BIG })],
+			compactHandler: async () => {
+				entered.resolve();
+				await gate.promise;
+			},
 		});
-		fake.setCompactHandler(async () => {
-			entered.resolve();
-			await gate.promise;
-		});
-		recordOf(fake.records, "s1").time = { idle: Date.now() };
-		await fake.idle("s1");
+		await schedule(fake, "s1");
 		await fake.advance(5 * MINUTE);
 		await entered.promise;
 		expect(fake.calls.compact).toHaveLength(1);
@@ -1136,14 +952,13 @@ describe("idle auto-compaction", () => {
 		const gate = deferred();
 		const fake = await start({
 			options: { compactModel: FAST },
-			sessions: [withRecord("s1", { model: BIG, time: {} })],
+			sessions: [withRecord("s1", { model: BIG })],
+			compactHandler: async () => {
+				entered.resolve();
+				await gate.promise;
+			},
 		});
-		fake.setCompactHandler(async () => {
-			entered.resolve();
-			await gate.promise;
-		});
-		recordOf(fake.records, "s1").time = { idle: Date.now() };
-		await fake.idle("s1");
+		await schedule(fake, "s1");
 		await fake.advance(5 * MINUTE);
 		await entered.promise;
 		expect(fake.calls.compact).toHaveLength(1);
@@ -1162,169 +977,191 @@ describe("idle auto-compaction", () => {
 		expect(fake.calls.switchModel).toHaveLength(2);
 	});
 
-	test("a late admission rejection after ended does not double-restore", async () => {
+	test("compactSubagents true does not enable idle compaction of subagents", async () => {
+		const fake = await start({
+			options: {
+				idleCompactMinutes: 5,
+				compactSubagents: true,
+				idleCompactSubagents: false,
+			},
+			sessions: [withRecord("subagent", { parentID: "parent-1" })],
+		});
+		await schedule(fake, "subagent");
+		await fake.advance(10 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+	});
+
+	test("a throwing session.get at execution end with per-model overrides skips until recovery", async () => {
 		const error = spyOn(console, "error").mockImplementation(() => {});
 		try {
-			const entered = deferred();
-			const gate = deferred();
+			let failNext = true;
 			const fake = await start({
-				options: { compactModel: FAST },
-				sessions: [withRecord("s1", { model: BIG, time: {} })],
+				options: {
+					idleCompactMinutes: 5,
+					idleCompactByModel: {
+						"commandcode/deepseek/deepseek-v4.1-flash": 55,
+					},
+				},
+				sessions: [withRecord("s1", { model: DEEPSEEK })],
+				getFailure: () => (failNext ? new Error("get boom") : undefined),
 			});
-			fake.setCompactHandler(async () => {
-				entered.resolve();
-				await gate.promise;
-			});
-			recordOf(fake.records, "s1").time = { idle: Date.now() };
-			await fake.idle("s1");
+			await schedule(fake, "s1");
+			failNext = false;
 			await fake.advance(5 * MINUTE);
-			await entered.promise;
-			await fake.emit(sessionEvent("session.compaction.ended", "s1"));
-			expect(fake.calls.switchModel).toHaveLength(2);
-			gate.reject(new Error("late admission boom"));
-			await flush();
-			expect(fake.calls.switchModel).toHaveLength(2);
-			expect(recordOf(fake.records, "s1").model).toEqual(BIG);
-			expect(fake.calls.prompt).toEqual([]);
+			expect(fake.calls.compact).toEqual([]);
+			expect(
+				error.mock.calls
+					.map((call) => String(call[0]))
+					.some((message) => message.includes("idle session lookup failed")),
+			).toBe(true);
+
+			await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+			await fake.advance(54 * MINUTE);
+			expect(fake.calls.compact).toEqual([]);
+			await fake.advance(MINUTE);
+			expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
 		} finally {
 			error.mockRestore();
 		}
 	});
 
-	test("activity during an in-flight switch aborts and restores the model", async () => {
+	test("a missing session model at execution end with per-model overrides skips until recovery", async () => {
+		const fake = await start({
+			options: {
+				idleCompactMinutes: 5,
+				idleCompactByModel: {
+					"commandcode/deepseek/deepseek-v4.1-flash": 55,
+				},
+			},
+			sessions: [withRecord("s1", { model: undefined })],
+		});
+		await schedule(fake, "s1");
+		await fake.advance(5 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+
+		recordOf(fake.records, "s1").model = DEEPSEEK;
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		await fake.advance(5 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+		await fake.advance(50 * MINUTE);
+		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
+	});
+
+	test("empty idleCompactByModel uses the global timeout independent of model lookup", async () => {
+		let failGet = true;
+		const fake = await start({
+			options: { idleCompactMinutes: 5, idleCompactByModel: {} },
+			sessions: [withRecord("s1", { model: undefined })],
+			getFailure: () => (failGet ? new Error("get boom") : undefined),
+		});
+		await schedule(fake, "s1");
+		expect(fake.calls.get).toBe(0);
+		failGet = false;
+		await fake.advance(5 * MINUTE);
+		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
+	});
+
+	test("a fire-time session.get failure with per-model overrides skips and reschedules next turn", async () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			let failAtFire = false;
+			const fake = await start({
+				options: {
+					idleCompactMinutes: 5,
+					idleCompactByModel: {
+						"commandcode/deepseek/deepseek-v4.1-flash": 55,
+					},
+				},
+				sessions: [withRecord("s1", { model: DEEPSEEK })],
+				getFailure: (call) =>
+					call === 2 && failAtFire ? new Error("fire get boom") : undefined,
+			});
+			await schedule(fake, "s1");
+			failAtFire = true;
+			await fake.advance(55 * MINUTE);
+			expect(fake.calls.compact).toEqual([]);
+			failAtFire = false;
+
+			await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+			await fake.advance(55 * MINUTE);
+			expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
+		} finally {
+			error.mockRestore();
+		}
+	});
+
+	test("a fire-time session without a resolvable model skips the global fallback", async () => {
+		const fake = await start({
+			options: {
+				idleCompactMinutes: 5,
+				idleCompactByModel: {
+					"commandcode/deepseek/deepseek-v4.1-flash": 55,
+				},
+			},
+			sessions: [withRecord("s1", { model: DEEPSEEK })],
+		});
+		await schedule(fake, "s1");
+		recordOf(fake.records, "s1").model = undefined;
+		await fake.advance(55 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+
+		recordOf(fake.records, "s1").model = DEEPSEEK;
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		await fake.advance(55 * MINUTE);
+		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
+	});
+
+	test("a fire-time effective timeout longer than elapsed defers instead of compacting early", async () => {
+		const fake = await start({
+			options: {
+				idleCompactMinutes: 5,
+				idleCompactByModel: {
+					"commandcode/deepseek/deepseek-v4.1-flash": 55,
+				},
+			},
+			sessions: [withRecord("s1", { model: BIG })],
+		});
+		await schedule(fake, "s1");
+		recordOf(fake.records, "s1").model = DEEPSEEK;
+		await fake.advance(5 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+		await fake.advance(49 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+		await fake.advance(MINUTE);
+		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
+	});
+
+	test("compaction.failed racing ahead of idle admission restores once and leaves no pending or retry", async () => {
 		const entered = deferred();
 		const gate = deferred();
 		const fake = await start({
 			options: { compactModel: FAST },
-			sessions: [withRecord("s1", { model: BIG, time: {} })],
-		});
-		fake.setSwitchModelHandler(async (input) => {
-			if (input.model.id === FAST.id) {
+			sessions: [withRecord("s1", { model: BIG })],
+			compactHandler: async () => {
 				entered.resolve();
 				await gate.promise;
-			}
+			},
 		});
-		recordOf(fake.records, "s1").time = { idle: Date.now() };
-		await fake.idle("s1");
+		await schedule(fake, "s1");
 		await fake.advance(5 * MINUTE);
 		await entered.promise;
-		await fake.emit(sessionEvent("session.step.started", "s1"));
-		gate.resolve();
-		await flush();
-		expect(fake.calls.compact).toEqual([]);
+		expect(fake.calls.compact).toHaveLength(1);
+		expect(fake.calls.switchModel).toEqual([{ sessionID: "s1", model: FAST }]);
+		await fake.emit(sessionEvent("session.compaction.failed", "s1"));
+		expect(recordOf(fake.records, "s1").model).toEqual(BIG);
 		expect(fake.calls.switchModel).toEqual([
 			{ sessionID: "s1", model: FAST },
 			{ sessionID: "s1", model: BIG },
 		]);
-		expect(recordOf(fake.records, "s1").model).toEqual(BIG);
+		gate.resolve();
+		await flush();
+		expect(fake.calls.switchModel).toHaveLength(2);
 		expect(fake.calls.prompt).toEqual([]);
-	});
+		await fake.advance(10 * MINUTE);
+		expect(fake.calls.compact).toHaveLength(1);
 
-	test("deletion during the watermark write aborts and prunes the watermark", async () => {
-		const entered = deferred();
-		const gate = deferred();
-		const fake = await start({
-			sessions: [withRecord("s1", { time: {} })],
-		});
-		fake.setStorageSetHandler(async () => {
-			entered.resolve();
-			await gate.promise;
-		});
-		recordOf(fake.records, "s1").time = { idle: Date.now() };
-		await fake.idle("s1");
+		await schedule(fake, "s1");
 		await fake.advance(5 * MINUTE);
-		await entered.promise;
-		fake.records.delete("s1");
-		await fake.emit(sessionEvent("session.deleted", "s1"));
-		gate.resolve();
-		await flush();
-		expect(fake.calls.compact).toEqual([]);
-		expect(fake.storageData.has(IDLE_WATERMARK_KEY)).toBe(false);
-	});
-
-	test("a session that becomes busy after the watermark write is not compacted", async () => {
-		const entered = deferred();
-		const gate = deferred();
-		const fake = await start({
-			sessions: [withRecord("s1", { time: {} })],
-		});
-		fake.setStorageSetHandler(async () => {
-			entered.resolve();
-			await gate.promise;
-		});
-		const stamp = Date.now();
-		recordOf(fake.records, "s1").time = { idle: stamp };
-		await fake.idle("s1");
-		await fake.advance(5 * MINUTE);
-		await entered.promise;
-		recordOf(fake.records, "s1").time = {
-			idle: stamp,
-			busy: stamp + 1_000,
-		};
-		gate.resolve();
-		await flush();
-		expect(fake.calls.compact).toEqual([]);
-	});
-
-	test("a member without storage does not disable persistence for a member with storage", async () => {
-		const error = spyOn(console, "error").mockImplementation(() => {});
-		try {
-			const storageData = new Map<string, unknown>();
-			const withoutStorage = await start({
-				noStorage: true,
-				sessions: [withRecord("s1", { time: {} })],
-			});
-			recordOf(withoutStorage.records, "s1").time = { idle: Date.now() };
-			await withoutStorage.idle("s1");
-			await withoutStorage.advance(5 * MINUTE);
-			expect(withoutStorage.calls.compact).toHaveLength(1);
-			expect(storageData.size).toBe(0);
-
-			const withStorage = await start({
-				storageData,
-				sessions: [withRecord("s2", { time: {} })],
-			});
-			recordOf(withStorage.records, "s2").time = { idle: Date.now() };
-			await withStorage.idle("s2");
-			await withStorage.advance(5 * MINUTE);
-			expect(withStorage.calls.compact).toHaveLength(1);
-			expect(storageData.get(IDLE_WATERMARK_KEY)).toMatchObject({
-				s1: expect.any(Number),
-				s2: expect.any(Number),
-			});
-			expect(
-				error.mock.calls
-					.map((call) => String(call[0]))
-					.filter((message) => message.includes("watermark storage")),
-			).toHaveLength(1);
-		} finally {
-			error.mockRestore();
-		}
-	});
-
-	test("departing leader timers are cleared and the next 60-second sweep re-arms", async () => {
-		const storageData = new Map<string, unknown>();
-		const leader = await start({
-			storageData,
-			sessions: [
-				withRecord("leader-session", {
-					time: { idle: BASE - 4 * MINUTE },
-				}),
-			],
-		});
-		const follower = await start({
-			storageData,
-			sessions: [
-				withRecord("follower-session", {
-					time: { idle: BASE - 4 * MINUTE },
-				}),
-			],
-		});
-		expect(follower.calls.compact).toEqual([]);
-		await leader.dispose();
-		expect(follower.calls.compact).toEqual([]);
-		await follower.advance(MINUTE);
-		expect(leader.calls.compact).toEqual([]);
-		expect(follower.calls.compact).toEqual([{ sessionID: "follower-session" }]);
+		expect(fake.calls.compact).toHaveLength(2);
 	});
 });

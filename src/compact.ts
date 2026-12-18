@@ -42,9 +42,12 @@ export interface PendingOverride {
 }
 
 export interface CompactToolOptions {
-	getSettings?: () => Pick<ContextWatchSettings, "compactModel">;
+	getSettings?: () => Pick<ContextWatchSettings, "compactModel"> & {
+		compactSubagents?: boolean;
+	};
 	pending?: Map<string, PendingOverride>;
 	attempting?: Set<string>;
+	isSubagent?: (sessionID: string) => boolean | Promise<boolean>;
 }
 
 export function sameModelRef(a: ModelRef, b: ModelRef): boolean {
@@ -201,7 +204,11 @@ export function compactContextTool(
 	options: CompactToolOptions = {},
 ): ToolDefinition {
 	const getSettings =
-		options.getSettings ?? (() => ({ compactModel: null as CompactModel }));
+		options.getSettings ??
+		(() => ({
+			compactModel: null as CompactModel,
+			compactSubagents: false,
+		}));
 	const pending = options.pending ?? new Map<string, PendingOverride>();
 	const attempting = options.attempting ?? new Set<string>();
 	let warnedUnsupported = false;
@@ -219,6 +226,18 @@ export function compactContextTool(
 			if (typeof sessionID !== "string" || !sessionID) {
 				return result("compact_context has no calling session.");
 			}
+			const settings = getSettings();
+			let subagent = false;
+			if (typeof options.isSubagent === "function") {
+				try {
+					subagent = await options.isSubagent(sessionID);
+				} catch {
+					subagent = false;
+				}
+			}
+			if (subagent && settings.compactSubagents !== true) {
+				return result("compact_context is disabled for subagent sessions.");
+			}
 			if (
 				typeof session.compact !== "function" ||
 				typeof session.prompt !== "function"
@@ -228,7 +247,7 @@ export function compactContextTool(
 				);
 			}
 
-			const compactModel = getSettings().compactModel;
+			const compactModel = settings.compactModel;
 			const normalFlow = async (): Promise<ToolResult> => {
 				try {
 					await session.compact?.({ sessionID });
