@@ -14,6 +14,7 @@ import {
 	usageTotal,
 	warningMessage,
 } from "./context";
+import { isBusyStatus, startIdleAutoCompact } from "./idle";
 import { Contract } from "./rpc";
 import {
 	type ContextWatchSettings,
@@ -44,6 +45,14 @@ const sessionIDOf = (data: unknown): string | undefined => {
 	const id = (data as { sessionID?: unknown }).sessionID;
 	return typeof id === "string" && id ? id : undefined;
 };
+
+const ACTIVITY_EVENT_TYPES = new Set([
+	"session.execution.started",
+	"session.inbox.enqueued",
+	"session.inbox.delivered",
+	"session.step.started",
+	"session.step.ended",
+]);
 
 export default {
 	id: "opencode-context-watch",
@@ -80,6 +89,14 @@ export default {
 		const lastWindow = new Map<string, number>();
 		const compacting = new Set<string>();
 		const pendingOverrides = new Map<string, PendingOverride>();
+		const compactAttempting = new Set<string>();
+		const idle = await startIdleAutoCompact({
+			ctx,
+			compacting,
+			pending: pendingOverrides,
+			compactAttempting,
+			getSettings: () => readSettings(ctx.options),
+		});
 
 		const statusOf = async (sessionID: string) => {
 			const settings = readSettings(ctx.options);
@@ -180,9 +197,24 @@ export default {
 					signal: cancel.signal,
 				})) {
 					const sessionID = sessionIDOf(event.data);
+					if (event.type === "session.idle") {
+						if (sessionID) await idle.onIdle(sessionID);
+						continue;
+					}
+					if (event.type === "session.status") {
+						if (sessionID) {
+							const data = event.data as { status?: unknown } | undefined;
+							if (isBusyStatus(data?.status)) idle.onActivity(sessionID);
+						}
+						continue;
+					}
+					if (sessionID && ACTIVITY_EVENT_TYPES.has(event.type)) {
+						idle.onActivity(sessionID);
+					}
 					if (event.type === "session.compaction.started") {
 						if (sessionID) {
 							compacting.add(sessionID);
+							await idle.onCompactionStarted(sessionID);
 							await publish(sessionID);
 						}
 						continue;
@@ -221,6 +253,7 @@ export default {
 							lastWindow.delete(sessionID);
 							compacting.delete(sessionID);
 							pendingOverrides.delete(sessionID);
+							await idle.onDeleted(sessionID);
 						}
 						continue;
 					}
@@ -247,6 +280,7 @@ export default {
 						compactContextTool(ctx.session, {
 							getSettings: () => readSettings(ctx.options),
 							pending: pendingOverrides,
+							attempting: compactAttempting,
 						}),
 					);
 				});
@@ -258,6 +292,7 @@ export default {
 
 		const registration = await ctx.session
 			.hook("context", (event) => {
+				idle.onActivity(event.sessionID);
 				if (compacting.has(event.sessionID)) return;
 				const settings = readSettings(ctx.options);
 				const modelWindow = windows.get(
@@ -292,18 +327,39 @@ export default {
 					),
 				);
 			})
-			.catch((err: unknown) => {
+			.catch(async (err: unknown) => {
 				// A rejected registration must not leave the event stream or the
 				// tool registration running with nothing to dispose them.
 				cancel.abort();
 				toolRegistration?.dispose();
+				await idle.cleanup();
 				throw err;
 			});
+
+		let idleRegistration: Registration | undefined;
+		try {
+			idleRegistration = await ctx.session.hook(
+				"experimental.idle",
+				async (event) => {
+					if (typeof event?.sessionID === "string" && event.sessionID) {
+						await idle.onIdle(event.sessionID);
+					}
+				},
+			);
+		} catch (err) {
+			console.error(
+				`${PREFIX} experimental.idle hook unavailable; using session.idle events:`,
+				err,
+			);
+		}
+		await idle.activate();
 
 		return async () => {
 			cancel.abort();
 			toolRegistration?.dispose();
+			idleRegistration?.dispose();
 			registration.dispose();
+			await idle.cleanup();
 			await restorePendingOnCleanup(ctx.session, pendingOverrides);
 		};
 	},

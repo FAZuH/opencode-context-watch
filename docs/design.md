@@ -19,17 +19,30 @@ and session-model rows come from the 2.3.0 promise API.
 | `ctx.options` | the object from `plugins[].options`, absent when unset | configuration |
 | `await ctx.model.list()` | `{ location, data: Model.Info[] }` — not a bare array | the model-window map |
 | `ctx.session.hook("context", cb)` | resolves `{ dispose() }`; event has `sessionID`, `model: { id, providerID, variant }`, `messages` | the per-request warning |
+| `ctx.session.hook("experimental.idle", cb)` | resolves `{ dispose() }`; event has `sessionID` and optional `background` work | idle trigger alongside `session.idle` |
 | `event.messages` | mutable array; appending `{ role: "user", content: [{ type: "text", text }] }` is accepted | carrying the warning to the model |
-| `ctx.event.subscribe({ signal })` | async iterable of `{ type, data }`; `session.step.ended` data has `sessionID` and `tokens` | the usage cache |
-| `session.compaction.started/ended/failed` | event stream entries carrying `data.sessionID` | suppress warnings and reset the pre-compaction sample |
-| `session.deleted` | event stream entry carrying `data.sessionID` | prune per-session state |
+| `ctx.event.subscribe({ signal })` | async iterable of `{ type, data }`; `session.step.ended` data has `sessionID` and `tokens` | the usage cache and idle/activity signal |
+| `session.idle` | event stream entry carrying `data.sessionID` | fallback idle trigger when the idle hook is unavailable |
+| `session.status`, `session.execution.started`, `session.inbox.enqueued`/`delivered`, `session.step.started`/`ended` | event stream entries carrying `data.sessionID`; `session.status` carries `status.type` `busy` or `retry` | cancel a pending idle timer |
+| `session.compaction.started/ended/failed` | event stream entries carrying `data.sessionID` | suppress warnings, reset the pre-compaction sample, cancel/cover idle timers |
+| `session.deleted` | event stream entry carrying `data.sessionID` | prune per-session state, timers, and idle watermarks |
 | `ctx.rpc.register(contract, handlers)` | resolves `{ events: { emit(type, data) } }`; optional on hosts without RPC | the sidebar's `status`, `getSettings`, and `setSetting` methods; `changed` and `settingsChanged` events |
 | `await ctx.tool.transform(cb)` | resolves `{ dispose() }`; `cb(editor)` is synchronous and `editor.add(definition)` registers a tool | the `compact_context` tool |
 | tool `execute(input, context)` | `context.sessionID` is the calling session; returns `{ content: string }` | session resolution and the result |
 | `await ctx.session.compact({ sessionID })` | admits a compaction and wakes the runner; rejects with `CompactionConflictError` | start the compaction |
 | `await ctx.session.switchModel({ sessionID, model })` | `model: { providerID, id, variant? }`; applies from the next model call | switch to the compact model and restore the original |
-| `ctx.session.get({ sessionID })` | resolves the session record (wrapped as `{ data }` by the service client); its `model` is `{ id, providerID, variant }` | read the original model before switching; window/status fallback |
-| `await ctx.session.prompt({ sessionID, text, delivery: "steer" })` | admits a user message; rejects with `PromptConflictError` | post `continue` after the summary |
+| `ctx.session.get({ sessionID })` | resolves the session record (wrapped as `{ data }` by the service client); its `model` is `{ id, providerID, variant }` (`id` may contain slashes, `variant` optional), `tokens` is cumulative, and `time` carries numeric epoch-ms `idle`/`busy` (busy > idle means busy; idle > busy means idle; a newly busy session has `busy` and no `idle`; boolean compatibility is kept) and `archived` | original model, window/status fallback, idle checks and empty-session skip |
+| `ctx.session.list(input?)` | paginated `{ data: SessionInfo[], cursor: { previous, next } }` (live probe 2026-12-18, page size 50, `next` base64 string) | reload/leader idle sweep |
+| `ctx.storage.get/set/remove(key)` | optional JSON key-value storage | persisted idle-compaction watermarks |
+| `await ctx.session.prompt({ sessionID, text, delivery: "steer" })` | admits a user message; rejects with `PromptConflictError` | post `continue` after manual `compact_context` summary only |
+
+A live read-only probe of `GET /api/session` on 2026-12-18 confirmed the list
+envelope, pagination cursor, epoch-ms `time.idle`/`time.busy` values (with no
+`busy` on idle sessions, and `archived` absent from the 50 returned rows), and
+the session model shape. The remaining idle rows (`experimental.idle`, the
+`session.idle`/activity event payloads, and `ctx.storage`) are structural
+assumptions from the OpenCode V2 plugin/client types; live-probe them before
+treating them as verified runtime facts.
 
 `session.usage.updated` also arrives on that stream. It is cumulative
 consumption for the whole session, not the current context size, so the plugin
@@ -46,15 +59,18 @@ or falls back to the no-override flow without switching models.
 ```
 setup ──► resolveOptions(ctx.options)          → log option problems once
       ──► ctx.model.list().data                 → "providerID/modelID" → context window
-      ──► ctx.event.subscribe({ signal })       → sessionID → last step usage
-      ──► ctx.session.hook("context", cb)       → readSettings(ctx.options) → assess → append warning
+      ──► idle runtime member + storage load     → leader ctx.session.list() reload sweep → timers
+      ──► ctx.event.subscribe({ signal })       → usage, idle triggers, activity cancels, compactions
+      ──► ctx.session.hook("context", cb)       → readSettings → assess → append warning, cancel idle timer
+      ──► ctx.session.hook("experimental.idle") → arm the session's idle timer
       ──► ctx.tool.transform(cb)               → compact_context tool (live settings, pending overrides)
       ──► ctx.rpc.register(contract, handlers)  → status / getSettings / setSetting + events
-      └─► returns cleanup: abort stream, dispose both registrations, best-effort model restore
+      └─► returns cleanup: abort stream, dispose registrations/hooks, clear idle timers, best-effort model restore
 ```
 
-`readSettings(ctx.options)` runs fresh on each hook and RPC call, so stored
-settings apply without a restart; the model-window map is built once at setup.
+`readSettings(ctx.options)` runs fresh on each hook, idle attempt, and RPC call,
+so stored settings apply without a restart; the model-window map is built once
+at setup.
 
 ```
 model request ──► session.step.ended ──► usage cache (per session)
@@ -128,10 +144,11 @@ the first one would show the warning in that step and lose it on the next
 
 ## Compaction and session state
 
-The `compact_context` tool is the plugin's one compaction trigger. It takes no
-input; it reads `sessionID` from the tool context, reads the effective settings
-fresh at execution time, admits the compaction with `ctx.session.compact`, then
-posts `continue` with `ctx.session.prompt({ delivery: "steer" })`. Both calls
+The `compact_context` tool is the plugin's manual compaction trigger; idle
+auto-compaction is the automatic one. It takes no input; it reads `sessionID`
+from the tool context, reads the effective settings fresh at execution time,
+admits the compaction with `ctx.session.compact`, then posts `continue` with
+`ctx.session.prompt({ delivery: "steer" })`. Both calls
 are admit-and-wake and return before the work finishes. The inbox runs the
 compaction first and keeps the steer text verbatim after the checkpoint.
 Conflicts and other failures return a short `{ content }` result instead of
@@ -143,7 +160,9 @@ throwing into the session loop.
 it is `null` or absent, `compact_context` keeps the behavior above and makes no
 `session.switchModel` calls.
 
-When a compact model is set, the tool is manual-`compact_context` only:
+When a compact model is set, the manual tool follows the same resolution that
+idle auto-compaction reuses (the idle flow stores a pending override with
+`continue: false`, so it restores the model without continuing):
 
 1. It reads the original model with `session.get`. If the host lacks
    `session.switchModel` or `session.get` (a warning is logged once), or the
@@ -171,8 +190,9 @@ is restored if the session is still on the compact model (or the model cannot be
 checked). If the current model differs, the user switched it manually, so the
 restore is skipped to avoid clobbering it and the continuation still queues.
 After a successful (or skipped) restore the tool posts the same `continue` steer
-prompt. A restore failure is logged and skips the continuation; a prompt failure
-is logged. On `session.compaction.failed` the pending override is cleared, the
+prompt unless the pending override is a `continue: false` idle override. A
+restore failure is logged and skips the continuation; a prompt failure is
+logged. On `session.compaction.failed` the pending override is cleared, the
 same checked restore runs, and no continuation is queued. On `session.deleted`
 the pending override is cleared without a restore. On plugin cleanup, pending
 overrides are cleared and each original model is restored best-effort; failures
@@ -189,6 +209,73 @@ context that no longer exists, so the first post-compaction request waits for a
 fresh `session.step.ended`. `session.deleted` drops the same entries plus the
 compacting mark and any pending override.
 
+## Idle auto-compaction
+
+`idleCompactMinutes` (default `5`, `0` disables) and `idleCompactByModel`
+(default `{}`, mapping `"providerID/id"` to minutes) set how long an idle
+session waits before the plugin compacts it. A map entry overrides the default
+for that model; `0` disables that model; an absent entry falls back to the
+default. Keys are trimmed and split on the first `/`; both sides must be
+non-empty and values are finite `>= 0`.
+
+Each session gets one timer armed by `ctx.session.hook("experimental.idle")`
+or the fallback `session.idle` event through the same idempotent path; an
+existing timer for the session is not reset. A live idle transition arms the
+effective timeout for the session's `session.model` key from now, ignoring a
+stale `time.idle` or matching old watermark; the fire-time validation decides.
+Activity cancels it: `session.status` with busy/retry, `session.execution.started`,
+`session.inbox.enqueued`/`delivered`, `session.step.started`/`ended`, and a
+`context` hook call. Activity and deletion bump a per-session epoch so an
+in-flight attempt aborts and a later idle transition re-arms.
+
+When the timer fires it re-reads the session with `session.get`. A session is
+busy when numeric `time.busy > time.idle` (or `busy` is present with no
+`idle`); `idle > busy` is idle; boolean `busy` compatibility remains.
+`archived` true or a nonzero timestamp also skips. It compacts only if the
+session is still in the same idle period (matching the armed `time.idle`; a
+vanished marker fails a sweep-armed timer), not busy/archived, and not holding
+a matching watermark. It skips empty sessions — the sum of `tokens.input +
+output + reasoning + cache.read + cache.write` is `<= 0` or `tokens` is
+missing — and sessions already compacting or holding a pending/in-flight
+compaction override; an empty idle period is watermarked so sweeps do not
+retry it. It calls `session.compact({ sessionID })` only and never
+`session.prompt`, so idle auto-compaction never posts a `continue` message.
+When `compactModel` is set and differs from the session model, it switches
+before admission, records `{ original, compact, continue: false }` as the
+pending override before awaiting `session.compact`, and the existing
+`session.compaction.ended` / `.failed` handlers restore the original model
+without continuing. An ended event racing ahead of admission still restores;
+a switch or admission failure is logged, restores immediately if still compact,
+and does not retry in the same idle period. Cleanup during an in-flight switch
+restores the model and stops; during admission it leaves the pending override
+to cleanup or ended/failed handling.
+
+Because compaction does not advance `session.time.idle`, the plugin persists
+`{ [sessionID]: idleTimestamp }` watermarks in optional `ctx.storage` under
+`context-watch.idle-compact.watermarks.v1`; when `time.idle` is absent it
+uses a stable negative marker derived from the activity epoch. The watermark
+is stored before an attempt, on skip-while-compacting, for empty idle periods,
+and when `session.compaction.started` preempts a timer, so a failed attempt
+waits for the next idle period and a reload does not duplicate a compaction for
+the same idle timestamp. `session.deleted` cancels the timer and prunes the
+watermark. Storage failure is per member, so a member without storage does not
+disable persistence for another member with working storage; missing or failing
+storage keeps watermarks in memory and logs once. Cleanup awaits the shared
+write chain before returning.
+
+The idle timer map and watermark cache live in a process-wide runtime under
+`globalThis[Symbol.for("fazuh.context-watch.idle.v1")]` with a ready-member set
+and a single leader. On setup the leader pages through `ctx.session.list()`
+(reading `data` and base64 `cursor.next`): watermarked sessions are skipped,
+sessions whose `time.idle` is already past the timeout compact immediately, and
+the rest arm timers for the remaining delay; a pending live-transition timer is
+left alone. Busy or disabled sessions have pending timers cleared. The leader
+also runs a 60-second reconcile sweep as a backup. When a leader leaves, its
+timers are cleared and there is no immediate handoff: the next ready member's
+60-second reconcile sweep re-arms from `time.idle`. Timers call `unref()`;
+cleanup removes the member and clears its timers, and the last member drops the
+runtime and clears all timers.
+
 ## Sidebar status and settings RPC
 
 The plugin registers `src/rpc.ts` when `ctx.rpc.register` exists. `status({
@@ -204,11 +291,13 @@ the warning path must work on a host with no RPC.
 
 `getSettings()` returns the flat effective settings object (`sidebar`,
 `warnPercent`, `warnTokens`, `windowTokens`, `rearmPercent`, `rearmTokens`,
-`verbose`, `message`, `compactModel`). `setSetting({ key, value })` validates
+`verbose`, `message`, `compactModel`, `idleCompactMinutes`,
+`idleCompactByModel`). `setSetting({ key, value })` validates
 one key, writes it atomically to the settings file, returns `{ ok, error? }`,
 and on success emits `settingsChanged` with `{ settings }` before returning.
-The settings schema and `settingsChanged` payload include `compactModel`;
-invalid keys and values return an error without writing. `compactModel` is
+The settings schema and `settingsChanged` payload include `compactModel`,
+`idleCompactMinutes`, and `idleCompactByModel`; invalid keys and values return
+an error without writing. `compactModel` is
 carried as an object or `null`, and the UI lists enabled models from the host's
 own `Models.List()` / `GET /api/model`; the plugin adds no model-list RPC.
 The existing `status` method and `changed` event schemas are unchanged.
@@ -248,8 +337,11 @@ the default. Unknown keys in the file are ignored. `setSetting` accepts
 strict types: numbers (and `null` where allowed) for numeric config keys,
 booleans for booleans, a non-empty string for `message`, a `compactModel` ref
 object (`providerID`/`id` non-empty strings, optional non-empty `variant`, no
-extra keys; stored fields are trimmed) or `null`, and returns a stable error
-without writing for an invalid key or value.
+extra keys; stored fields are trimmed) or `null`, `idleCompactMinutes` as a
+finite number `>= 0`, and `idleCompactByModel` as an object mapping
+`"providerID/id"` to finite numbers `>= 0` (non-objects and arrays rejected;
+keys canonicalized by trimming and splitting on the first `/`), and returns a
+stable error without writing for an invalid key or value.
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -261,7 +353,9 @@ without writing for an invalid key or value.
 | `verbose` | `false` | Log every context warning to the service log. |
 | `message` | default template | Injection template; placeholders `{usage}` `{percent}` `{tokens}` `{window}`. |
 | `sidebar` | `true` | Show the TUI sidebar section. |
-| `compactModel` | `null` | Model ref `{ providerID, id, variant? }` for manual `compact_context` compaction; `null` disables model switching. |
+| `compactModel` | `null` | Model ref `{ providerID, id, variant? }` for manual `compact_context` and idle auto-compaction; `null` disables model switching. |
+| `idleCompactMinutes` | `5` | Minutes idle before auto-compaction; `0` disables. |
+| `idleCompactByModel` | `{}` | Map `"providerID/id"` to minutes overriding the default; `0` disables that model. Keys are trimmed and split on the first `/`. |
 
 A rejected value is written to the OpenCode service log with `console.error`
 as `[context-watch] <key>: <message>`; unknown option keys and a non-object
@@ -274,6 +368,14 @@ these lines are only visible in a service log or terminal run.
 - A failed `ctx.model.list()` logs once and disables the percent band.
 - A `session.step.ended` with missing or malformed `data` is skipped; it must
   never throw out of the drain loop, which would kill the only usage source.
+- Idle auto-compaction logs and drops a failed switch or compaction admission,
+  restores the compact-model override immediately when needed, and waits for the
+  next idle timestamp instead of retrying.
+- A session with missing `tokens` or a non-positive token sum, a busy/archived
+  session, and a session already compacting or pending are skipped without a
+  duplicate idle compaction.
+- Missing or failing `ctx.storage` keeps idle watermarks in memory and logs
+  once; malformed watermark entries are ignored.
 - A rejected `ctx.session.hook()` registration aborts the event stream before
   setup rethrows, so a failed setup cannot orphan a live iterator.
 - The event loop is wrapped; it logs only on a non-abort failure and exits
@@ -304,6 +406,9 @@ bun build src/index.ts --outdir dist
 
 `tests/plugin.test.ts` drives the real plugin against a fake V2 context (model
 list, event stream, context hook) and asserts the public behavior: what gets
-appended to `event.messages`, what gets logged, and what cleanup does. A
+appended to `event.messages`, what gets logged, and what cleanup does.
+`tests/idle.test.ts` uses Bun fake timers and a fake session/storage context to
+pin idle timers, activity cancellation, reload sweeps, watermarks, empty and
+compacting skips, failures, deletion, and the no-continue compact-model path. A
 two-turn live run should echo a unique marker from a `message` template with
 `warnPercent` set low enough to always fire.

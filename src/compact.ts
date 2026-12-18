@@ -37,11 +37,14 @@ const promptErrorResult = (err: unknown): ToolResult =>
 export interface PendingOverride {
 	original: ModelRef;
 	compact: ModelRef;
+	/** False for idle auto-compaction: restore the model but post no continue. */
+	continue?: boolean;
 }
 
 export interface CompactToolOptions {
 	getSettings?: () => Pick<ContextWatchSettings, "compactModel">;
 	pending?: Map<string, PendingOverride>;
+	attempting?: Set<string>;
 }
 
 export function sameModelRef(a: ModelRef, b: ModelRef): boolean {
@@ -52,21 +55,9 @@ export function sameModelRef(a: ModelRef, b: ModelRef): boolean {
 	);
 }
 
-export async function sessionModel(
-	session: SessionCommands,
-	sessionID: string,
-): Promise<ModelRef | undefined> {
-	if (typeof session.get !== "function") return undefined;
-	const response = (await session.get({ sessionID })) as
-		| {
-				data?: {
-					model?: { providerID?: unknown; id?: unknown; variant?: unknown };
-				};
-				model?: { providerID?: unknown; id?: unknown; variant?: unknown };
-		  }
-		| undefined;
-	const record = response?.data ?? response;
-	const model = record?.model;
+export function modelRefFromInfo(
+	model: { providerID?: unknown; id?: unknown; variant?: unknown } | undefined,
+): ModelRef | undefined {
 	if (
 		typeof model?.providerID !== "string" ||
 		!model.providerID ||
@@ -86,7 +77,24 @@ export async function sessionModel(
 	};
 }
 
-async function restoreModel(
+export async function sessionModel(
+	session: SessionCommands,
+	sessionID: string,
+): Promise<ModelRef | undefined> {
+	if (typeof session.get !== "function") return undefined;
+	const response = (await session.get({ sessionID })) as
+		| {
+				data?: {
+					model?: { providerID?: unknown; id?: unknown; variant?: unknown };
+				};
+				model?: { providerID?: unknown; id?: unknown; variant?: unknown };
+		  }
+		| undefined;
+	const record = response?.data ?? response;
+	return modelRefFromInfo(record?.model);
+}
+
+export async function restoreModel(
 	session: SessionCommands,
 	sessionID: string,
 	model: ModelRef,
@@ -107,10 +115,11 @@ async function restoreModel(
 	}
 }
 
-async function restoreIfStillCompact(
+export async function restoreIfStillCompact(
 	session: SessionCommands,
 	sessionID: string,
 	pending: PendingOverride,
+	label = "compact model restore failed",
 ): Promise<boolean> {
 	let shouldRestore = true;
 	if (typeof session.get === "function") {
@@ -127,7 +136,7 @@ async function restoreIfStillCompact(
 		}
 	}
 	if (!shouldRestore) return true;
-	return restoreModel(session, sessionID, pending.original);
+	return restoreModel(session, sessionID, pending.original, label);
 }
 
 export async function handleCompactionEnded(
@@ -140,6 +149,7 @@ export async function handleCompactionEnded(
 	pendingMap.delete(sessionID);
 	const safe = await restoreIfStillCompact(session, sessionID, pending);
 	if (!safe) return;
+	if (pending.continue === false) return;
 	if (typeof session.prompt !== "function") {
 		console.error(
 			`${PREFIX} continuation prompt failed for ${sessionID}: host has no session.prompt`,
@@ -193,7 +203,7 @@ export function compactContextTool(
 	const getSettings =
 		options.getSettings ?? (() => ({ compactModel: null as CompactModel }));
 	const pending = options.pending ?? new Map<string, PendingOverride>();
-	const attempting = new Set<string>();
+	const attempting = options.attempting ?? new Set<string>();
 	let warnedUnsupported = false;
 
 	return {

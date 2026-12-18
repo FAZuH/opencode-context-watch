@@ -578,7 +578,7 @@ describe("plugin setup", () => {
 		expect(fake.aborted()).toBe(false);
 		await fake.dispose();
 		expect(fake.aborted()).toBe(true);
-		expect(fake.disposals()).toBe(1);
+		expect(fake.disposals()).toBe(2);
 	});
 });
 

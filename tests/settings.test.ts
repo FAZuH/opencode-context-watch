@@ -210,6 +210,61 @@ describe("readSettings", () => {
 		}
 	});
 
+	test("idle settings layer stored values over options over defaults", () => {
+		expect(readSettings(undefined).idleCompactMinutes).toBe(5);
+		expect(readSettings(undefined).idleCompactByModel).toEqual({});
+		expect(
+			readSettings({
+				idleCompactMinutes: 7,
+				idleCompactByModel: { "acme/fast": 2 },
+			}),
+		).toEqual({
+			...DEFAULT_SETTINGS,
+			idleCompactMinutes: 7,
+			idleCompactByModel: { "acme/fast": 2 },
+		});
+
+		writeRaw(
+			JSON.stringify({
+				idleCompactMinutes: 3,
+				idleCompactByModel: { " acme / fast ": 1, "acme/tiny": 0 },
+			}),
+		);
+		expect(
+			readSettings({
+				idleCompactMinutes: 8,
+				idleCompactByModel: { "acme/fast": 9, "acme/big": 4 },
+			}),
+		).toEqual({
+			...DEFAULT_SETTINGS,
+			idleCompactMinutes: 3,
+			idleCompactByModel: { "acme/fast": 1, "acme/tiny": 0 },
+		});
+	});
+
+	test("an invalid stored idle setting logs and falls back to options", () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			writeRaw(
+				JSON.stringify({
+					idleCompactMinutes: -1,
+					idleCompactByModel: { "acme/": 1 },
+				}),
+			);
+			const settings = readSettings({
+				idleCompactMinutes: 2,
+				idleCompactByModel: { "acme/fast": 1 },
+			});
+			expect(settings.idleCompactMinutes).toBe(2);
+			expect(settings.idleCompactByModel).toEqual({ "acme/fast": 1 });
+			const messages = error.mock.calls.map((call) => String(call[0]));
+			expect(messages.some((m) => m.includes("idleCompactMinutes"))).toBe(true);
+			expect(messages.some((m) => m.includes("idleCompactByModel"))).toBe(true);
+		} finally {
+			error.mockRestore();
+		}
+	});
+
 	test("settingsFile follows the override, XDG_STATE_HOME, then home", () => {
 		expect(settingsFile()).toBe(join(stateDir as string, "settings.json"));
 
@@ -386,6 +441,83 @@ describe("validateSetting", () => {
 		expect(validateSetting("windowTokens", 0).ok).toBe(false);
 	});
 
+	test("accepts and canonicalizes idle settings", () => {
+		expect(validateSetting("idleCompactMinutes", 0)).toEqual({
+			ok: true,
+			key: "idleCompactMinutes",
+			value: 0,
+		});
+		expect(validateSetting("idleCompactMinutes", 2.5)).toEqual({
+			ok: true,
+			key: "idleCompactMinutes",
+			value: 2.5,
+		});
+		expect(
+			validateSetting("idleCompactByModel", {
+				" acme / fast ": 1,
+				"other/team/tiny": 0,
+			}),
+		).toEqual({
+			ok: true,
+			key: "idleCompactByModel",
+			value: { "acme/fast": 1, "other/team/tiny": 0 },
+		});
+		expect(validateSetting("idleCompactByModel", {})).toEqual({
+			ok: true,
+			key: "idleCompactByModel",
+			value: {},
+		});
+	});
+
+	test("idle settings reject malformed values with stable errors", () => {
+		const minutesError: SettingValidation = {
+			ok: false,
+			error: "idleCompactMinutes must be a number greater than or equal to 0",
+		};
+		for (const value of [
+			-1,
+			null,
+			"5",
+			true,
+			Number.POSITIVE_INFINITY,
+			Number.NaN,
+		]) {
+			expect(validateSetting("idleCompactMinutes", value)).toEqual(
+				minutesError,
+			);
+		}
+
+		const mapError: SettingValidation = {
+			ok: false,
+			error:
+				'idleCompactByModel must be a map of "providerID/modelID" to a number greater than or equal to 0',
+		};
+		const invalidMaps = [
+			undefined,
+			null,
+			"acme/fast",
+			5,
+			[],
+			[{ "acme/fast": 1 }],
+			{ "": 1 },
+			{ acme: 1 },
+			{ "/fast": 1 },
+			{ "acme/": 1 },
+			{ " /fast": 1 },
+			{ "acme/ ": 1 },
+			{ "acme/fast": -1 },
+			{ "acme/fast": Number.POSITIVE_INFINITY },
+			{ "acme/fast": Number.NaN },
+			{ "acme/fast": "1" },
+			{ "acme/fast": null },
+			{ "acme/fast": true },
+			{ "acme/fast": 1, "acme/": 2 },
+		];
+		for (const value of invalidMaps) {
+			expect(validateSetting("idleCompactByModel", value)).toEqual(mapError);
+		}
+	});
+
 	test("rejects unknown keys", () => {
 		expect(validateSetting("bogus", 1)).toEqual({
 			ok: false,
@@ -455,6 +587,28 @@ describe("setSetting", () => {
 		expect(JSON.parse(readFileSync(settingsFile(), "utf8"))).toEqual({
 			sidebar: false,
 			warnPercent: 0.6,
+		});
+	});
+
+	test("writes and preserves idle settings in canonical form", () => {
+		expect(setSetting("idleCompactByModel", { " acme / fast ": 1 })).toEqual({
+			ok: true,
+		});
+		expect(JSON.parse(readFileSync(settingsFile(), "utf8"))).toEqual({
+			idleCompactByModel: { "acme/fast": 1 },
+		});
+		expect(setSetting("idleCompactMinutes", 0)).toEqual({ ok: true });
+		expect(setSetting("sidebar", false)).toEqual({ ok: true });
+		expect(readSettings(undefined)).toEqual({
+			...DEFAULT_SETTINGS,
+			idleCompactMinutes: 0,
+			idleCompactByModel: { "acme/fast": 1 },
+			sidebar: false,
+		});
+		expect(JSON.parse(readFileSync(settingsFile(), "utf8"))).toEqual({
+			sidebar: false,
+			idleCompactMinutes: 0,
+			idleCompactByModel: { "acme/fast": 1 },
 		});
 	});
 

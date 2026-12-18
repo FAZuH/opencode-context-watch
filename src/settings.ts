@@ -21,7 +21,9 @@ import {
 	COMPACT_MODEL_EXPECTED,
 	type ContextWatchOptions,
 	DEFAULTS,
+	IDLE_COMPACT_BY_MODEL_EXPECTED,
 	parseCompactModel,
+	parseIdleCompactByModel,
 	resolveOptions,
 } from "./config";
 
@@ -146,6 +148,8 @@ export function readSettings(optionsRaw: unknown): ContextWatchSettings {
 		verbose: pick("verbose", base.verbose),
 		message: pick("message", base.message),
 		compactModel: pick("compactModel", base.compactModel),
+		idleCompactMinutes: pick("idleCompactMinutes", base.idleCompactMinutes),
+		idleCompactByModel: pick("idleCompactByModel", base.idleCompactByModel),
 	};
 }
 
@@ -182,6 +186,35 @@ export function validateSetting(
 				};
 			}
 			return { ok: true, key: "compactModel", value: parsed.value };
+		}
+		case "idleCompactMinutes": {
+			if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+				return {
+					ok: false,
+					error:
+						"idleCompactMinutes must be a number greater than or equal to 0",
+				};
+			}
+			return {
+				ok: true,
+				key: "idleCompactMinutes",
+				value: resolveOptions({ idleCompactMinutes: value }).options
+					.idleCompactMinutes,
+			};
+		}
+		case "idleCompactByModel": {
+			const parsed = parseIdleCompactByModel(value);
+			if (!parsed.ok) {
+				return {
+					ok: false,
+					error: `idleCompactByModel must be ${IDLE_COMPACT_BY_MODEL_EXPECTED}`,
+				};
+			}
+			return {
+				ok: true,
+				key: "idleCompactByModel",
+				value: parsed.value,
+			};
 		}
 		case "warnPercent": {
 			if (value !== null && typeof value !== "number") {

@@ -22,6 +22,11 @@ const SETTINGS_SCHEMA = {
 			required: ["providerID", "id"],
 			additionalProperties: false,
 		},
+		idleCompactMinutes: { type: "number" },
+		idleCompactByModel: {
+			type: "object",
+			additionalProperties: { type: "number" },
+		},
 	},
 	required: [
 		"sidebar",
@@ -33,6 +38,8 @@ const SETTINGS_SCHEMA = {
 		"verbose",
 		"message",
 		"compactModel",
+		"idleCompactMinutes",
+		"idleCompactByModel",
 	],
 	additionalProperties: false,
 } as const;
