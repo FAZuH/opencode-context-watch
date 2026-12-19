@@ -210,6 +210,100 @@ describe("readSettings", () => {
 		}
 	});
 
+	test("idle settings layer stored values over options over defaults", () => {
+		expect(readSettings(undefined).idleCompactMinutes).toBe(5);
+		expect(readSettings(undefined).idleCompactByModel).toEqual({});
+		expect(readSettings(undefined).idleCompactSubagents).toBe(false);
+		expect(
+			readSettings({
+				idleCompactMinutes: 7,
+				idleCompactByModel: { "acme/fast": 2 },
+				idleCompactSubagents: true,
+			}),
+		).toEqual({
+			...DEFAULT_SETTINGS,
+			idleCompactMinutes: 7,
+			idleCompactByModel: { "acme/fast": 2 },
+			idleCompactSubagents: true,
+		});
+
+		writeRaw(
+			JSON.stringify({
+				idleCompactMinutes: 3,
+				idleCompactByModel: { " acme / fast ": 1, "acme/tiny": 0 },
+				idleCompactSubagents: false,
+			}),
+		);
+		expect(
+			readSettings({
+				idleCompactMinutes: 8,
+				idleCompactByModel: { "acme/fast": 9, "acme/big": 4 },
+				idleCompactSubagents: true,
+			}),
+		).toEqual({
+			...DEFAULT_SETTINGS,
+			idleCompactMinutes: 3,
+			idleCompactByModel: { "acme/fast": 1, "acme/tiny": 0 },
+			idleCompactSubagents: false,
+		});
+	});
+
+	test("an invalid stored idle setting logs and falls back to options", () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			writeRaw(
+				JSON.stringify({
+					idleCompactMinutes: -1,
+					idleCompactByModel: { "acme/": 1 },
+					idleCompactSubagents: "yes",
+				}),
+			);
+			const settings = readSettings({
+				idleCompactMinutes: 2,
+				idleCompactByModel: { "acme/fast": 1 },
+				idleCompactSubagents: true,
+			});
+			expect(settings.idleCompactMinutes).toBe(2);
+			expect(settings.idleCompactByModel).toEqual({ "acme/fast": 1 });
+			expect(settings.idleCompactSubagents).toBe(true);
+			const messages = error.mock.calls.map((call) => String(call[0]));
+			expect(messages.some((m) => m.includes("idleCompactMinutes"))).toBe(true);
+			expect(messages.some((m) => m.includes("idleCompactByModel"))).toBe(true);
+			expect(messages.some((m) => m.includes("idleCompactSubagents"))).toBe(
+				true,
+			);
+		} finally {
+			error.mockRestore();
+		}
+	});
+
+	test("compactSubagents layers stored values over options over defaults", () => {
+		expect(readSettings(undefined).compactSubagents).toBe(false);
+		expect(readSettings({ compactSubagents: true }).compactSubagents).toBe(
+			true,
+		);
+		writeRaw(JSON.stringify({ compactSubagents: false }));
+		expect(readSettings({ compactSubagents: true }).compactSubagents).toBe(
+			false,
+		);
+		writeRaw(
+			JSON.stringify({ compactSubagents: "yes", idleCompactSubagents: "no" }),
+		);
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			expect(
+				readSettings({
+					compactSubagents: true,
+					idleCompactSubagents: true,
+				}).compactSubagents,
+			).toBe(true);
+			const messages = error.mock.calls.map((call) => String(call[0]));
+			expect(messages.some((m) => m.includes("compactSubagents"))).toBe(true);
+		} finally {
+			error.mockRestore();
+		}
+	});
+
 	test("settingsFile follows the override, XDG_STATE_HOME, then home", () => {
 		expect(settingsFile()).toBe(join(stateDir as string, "settings.json"));
 
@@ -245,6 +339,26 @@ describe("validateSetting", () => {
 		expect(validateSetting("verbose", true)).toEqual({
 			ok: true,
 			key: "verbose",
+			value: true,
+		});
+		expect(validateSetting("idleCompactSubagents", false)).toEqual({
+			ok: true,
+			key: "idleCompactSubagents",
+			value: false,
+		});
+		expect(validateSetting("idleCompactSubagents", true)).toEqual({
+			ok: true,
+			key: "idleCompactSubagents",
+			value: true,
+		});
+		expect(validateSetting("compactSubagents", false)).toEqual({
+			ok: true,
+			key: "compactSubagents",
+			value: false,
+		});
+		expect(validateSetting("compactSubagents", true)).toEqual({
+			ok: true,
+			key: "compactSubagents",
 			value: true,
 		});
 		expect(validateSetting("message", "hello")).toEqual({
@@ -325,6 +439,16 @@ describe("validateSetting", () => {
 			ok: false,
 			error: "verbose must be a boolean",
 		});
+		for (const value of ["true", 1, null, {}, [true]]) {
+			expect(validateSetting("idleCompactSubagents", value)).toEqual({
+				ok: false,
+				error: "idleCompactSubagents must be a boolean",
+			});
+			expect(validateSetting("compactSubagents", value)).toEqual({
+				ok: false,
+				error: "compactSubagents must be a boolean",
+			});
+		}
 		expect(validateSetting("message", "  ")).toEqual({
 			ok: false,
 			error: "message must be a non-empty string",
@@ -384,6 +508,83 @@ describe("validateSetting", () => {
 		expect(validateSetting("warnPercent", 101).ok).toBe(false);
 		expect(validateSetting("warnTokens", 0).ok).toBe(false);
 		expect(validateSetting("windowTokens", 0).ok).toBe(false);
+	});
+
+	test("accepts and canonicalizes idle settings", () => {
+		expect(validateSetting("idleCompactMinutes", 0)).toEqual({
+			ok: true,
+			key: "idleCompactMinutes",
+			value: 0,
+		});
+		expect(validateSetting("idleCompactMinutes", 2.5)).toEqual({
+			ok: true,
+			key: "idleCompactMinutes",
+			value: 2.5,
+		});
+		expect(
+			validateSetting("idleCompactByModel", {
+				" acme / fast ": 1,
+				"other/team/tiny": 0,
+			}),
+		).toEqual({
+			ok: true,
+			key: "idleCompactByModel",
+			value: { "acme/fast": 1, "other/team/tiny": 0 },
+		});
+		expect(validateSetting("idleCompactByModel", {})).toEqual({
+			ok: true,
+			key: "idleCompactByModel",
+			value: {},
+		});
+	});
+
+	test("idle settings reject malformed values with stable errors", () => {
+		const minutesError: SettingValidation = {
+			ok: false,
+			error: "idleCompactMinutes must be a number greater than or equal to 0",
+		};
+		for (const value of [
+			-1,
+			null,
+			"5",
+			true,
+			Number.POSITIVE_INFINITY,
+			Number.NaN,
+		]) {
+			expect(validateSetting("idleCompactMinutes", value)).toEqual(
+				minutesError,
+			);
+		}
+
+		const mapError: SettingValidation = {
+			ok: false,
+			error:
+				'idleCompactByModel must be a map of "providerID/modelID" to a number greater than or equal to 0',
+		};
+		const invalidMaps = [
+			undefined,
+			null,
+			"acme/fast",
+			5,
+			[],
+			[{ "acme/fast": 1 }],
+			{ "": 1 },
+			{ acme: 1 },
+			{ "/fast": 1 },
+			{ "acme/": 1 },
+			{ " /fast": 1 },
+			{ "acme/ ": 1 },
+			{ "acme/fast": -1 },
+			{ "acme/fast": Number.POSITIVE_INFINITY },
+			{ "acme/fast": Number.NaN },
+			{ "acme/fast": "1" },
+			{ "acme/fast": null },
+			{ "acme/fast": true },
+			{ "acme/fast": 1, "acme/": 2 },
+		];
+		for (const value of invalidMaps) {
+			expect(validateSetting("idleCompactByModel", value)).toEqual(mapError);
+		}
 	});
 
 	test("rejects unknown keys", () => {
@@ -455,6 +656,34 @@ describe("setSetting", () => {
 		expect(JSON.parse(readFileSync(settingsFile(), "utf8"))).toEqual({
 			sidebar: false,
 			warnPercent: 0.6,
+		});
+	});
+
+	test("writes and preserves idle settings in canonical form", () => {
+		expect(setSetting("idleCompactByModel", { " acme / fast ": 1 })).toEqual({
+			ok: true,
+		});
+		expect(JSON.parse(readFileSync(settingsFile(), "utf8"))).toEqual({
+			idleCompactByModel: { "acme/fast": 1 },
+		});
+		expect(setSetting("idleCompactMinutes", 0)).toEqual({ ok: true });
+		expect(setSetting("idleCompactSubagents", true)).toEqual({ ok: true });
+		expect(setSetting("compactSubagents", true)).toEqual({ ok: true });
+		expect(setSetting("sidebar", false)).toEqual({ ok: true });
+		expect(readSettings(undefined)).toEqual({
+			...DEFAULT_SETTINGS,
+			idleCompactMinutes: 0,
+			idleCompactByModel: { "acme/fast": 1 },
+			idleCompactSubagents: true,
+			compactSubagents: true,
+			sidebar: false,
+		});
+		expect(JSON.parse(readFileSync(settingsFile(), "utf8"))).toEqual({
+			sidebar: false,
+			idleCompactMinutes: 0,
+			idleCompactByModel: { "acme/fast": 1 },
+			idleCompactSubagents: true,
+			compactSubagents: true,
 		});
 	});
 

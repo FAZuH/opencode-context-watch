@@ -14,6 +14,7 @@ import {
 	usageTotal,
 	warningMessage,
 } from "./context";
+import { isBusyStatus, startIdleAutoCompact } from "./idle";
 import { Contract } from "./rpc";
 import {
 	type ContextWatchSettings,
@@ -21,6 +22,7 @@ import {
 	setSetting as writeSetting,
 } from "./settings";
 import { contextStatus } from "./status";
+import { createSubagentResolver } from "./subagent";
 import type {
 	PluginContext,
 	Registration,
@@ -44,6 +46,17 @@ const sessionIDOf = (data: unknown): string | undefined => {
 	const id = (data as { sessionID?: unknown }).sessionID;
 	return typeof id === "string" && id ? id : undefined;
 };
+
+const ACTIVITY_EVENT_TYPES = new Set([
+	"session.execution.started",
+	"session.inbox.enqueued",
+]);
+
+const EXECUTION_END_EVENT_TYPES = new Set([
+	"session.execution.succeeded",
+	"session.execution.failed",
+	"session.execution.interrupted",
+]);
 
 export default {
 	id: "opencode-context-watch",
@@ -80,6 +93,15 @@ export default {
 		const lastWindow = new Map<string, number>();
 		const compacting = new Set<string>();
 		const pendingOverrides = new Map<string, PendingOverride>();
+		const compactAttempting = new Set<string>();
+		const idle = await startIdleAutoCompact({
+			ctx,
+			compacting,
+			pending: pendingOverrides,
+			compactAttempting,
+			getSettings: () => readSettings(ctx.options),
+		});
+		const subagents = createSubagentResolver(ctx.session);
 
 		const statusOf = async (sessionID: string) => {
 			const settings = readSettings(ctx.options);
@@ -180,9 +202,20 @@ export default {
 					signal: cancel.signal,
 				})) {
 					const sessionID = sessionIDOf(event.data);
+					if (event.type === "session.status") {
+						if (sessionID) {
+							const data = event.data as { status?: unknown } | undefined;
+							if (isBusyStatus(data?.status)) idle.onActivity(sessionID);
+						}
+						continue;
+					}
+					if (sessionID && ACTIVITY_EVENT_TYPES.has(event.type)) {
+						idle.onActivity(sessionID);
+					}
 					if (event.type === "session.compaction.started") {
 						if (sessionID) {
 							compacting.add(sessionID);
+							idle.onCompactionStarted(sessionID);
 							await publish(sessionID);
 						}
 						continue;
@@ -197,6 +230,7 @@ export default {
 							compacting.delete(sessionID);
 							usage.delete(sessionID);
 							lastWarned.delete(sessionID);
+							idle.onCompactionEnded(sessionID);
 							if (event.type === "session.compaction.ended") {
 								await handleCompactionEnded(
 									ctx.session,
@@ -221,15 +255,22 @@ export default {
 							lastWindow.delete(sessionID);
 							compacting.delete(sessionID);
 							pendingOverrides.delete(sessionID);
+							subagents.forget(sessionID);
+							idle.onDeleted(sessionID);
 						}
+						continue;
+					}
+					if (sessionID && EXECUTION_END_EVENT_TYPES.has(event.type)) {
+						await idle.onExecutionEnded(sessionID);
 						continue;
 					}
 					if (event.type !== "session.step.ended") continue;
 					// A malformed payload must not throw out of the loop: that would
 					// kill the only usage source for the rest of the session.
 					const step = event.data as Partial<StepEndedData> | undefined;
-					if (!step || typeof step.sessionID !== "string" || !step.tokens)
-						continue;
+					if (!step || typeof step.sessionID !== "string") continue;
+					idle.onStepEnded(step.sessionID, step.tokens);
+					if (!step.tokens) continue;
 					usage.set(step.sessionID, step.tokens);
 					await publish(step.sessionID);
 				}
@@ -247,6 +288,8 @@ export default {
 						compactContextTool(ctx.session, {
 							getSettings: () => readSettings(ctx.options),
 							pending: pendingOverrides,
+							attempting: compactAttempting,
+							isSubagent: (sessionID) => subagents.isSubagent(sessionID),
 						}),
 					);
 				});
@@ -257,7 +300,8 @@ export default {
 		}
 
 		const registration = await ctx.session
-			.hook("context", (event) => {
+			.hook("context", async (event) => {
+				idle.onActivity(event.sessionID);
 				if (compacting.has(event.sessionID)) return;
 				const settings = readSettings(ctx.options);
 				const modelWindow = windows.get(
@@ -269,6 +313,11 @@ export default {
 				}
 				const tokens = usageTotal(usage.get(event.sessionID));
 				if (tokens === undefined) return;
+				if (!settings.compactSubagents) {
+					const subagent = await subagents.isSubagent(event.sessionID);
+					if (compacting.has(event.sessionID)) return;
+					if (subagent) return;
+				}
 				const result = assess(
 					settings,
 					tokens,
@@ -292,11 +341,13 @@ export default {
 					),
 				);
 			})
-			.catch((err: unknown) => {
+			.catch(async (err: unknown) => {
 				// A rejected registration must not leave the event stream or the
 				// tool registration running with nothing to dispose them.
 				cancel.abort();
 				toolRegistration?.dispose();
+				subagents.clear();
+				await idle.cleanup();
 				throw err;
 			});
 
@@ -304,6 +355,8 @@ export default {
 			cancel.abort();
 			toolRegistration?.dispose();
 			registration.dispose();
+			subagents.clear();
+			await idle.cleanup();
 			await restorePendingOnCleanup(ctx.session, pendingOverrides);
 		};
 	},

@@ -9,6 +9,7 @@
 import type { ModelRef } from "./types";
 
 export type CompactModel = ModelRef | null;
+export type IdleCompactByModel = Record<string, number>;
 
 export interface ContextWatchOptions {
 	warnPercent?: number | null;
@@ -19,6 +20,10 @@ export interface ContextWatchOptions {
 	verbose?: boolean;
 	message?: string;
 	compactModel?: CompactModel;
+	idleCompactMinutes?: number;
+	idleCompactByModel?: IdleCompactByModel;
+	idleCompactSubagents?: boolean;
+	compactSubagents?: boolean;
 }
 
 export interface ConfigProblem {
@@ -37,10 +42,17 @@ export const DEFAULTS: Required<ContextWatchOptions> = {
 1. Persist only what your workflow requires: scratch space, memory, or task notes. Do not create a git commit unless the task asks for one.
 2. Call the compact_context tool to compact and continue.`,
 	compactModel: null,
+	idleCompactMinutes: 5,
+	idleCompactByModel: {},
+	idleCompactSubagents: false,
+	compactSubagents: false,
 };
 
 export const COMPACT_MODEL_EXPECTED =
 	"a model ref with non-empty providerID and id and optional non-empty variant, or null";
+
+export const IDLE_COMPACT_BY_MODEL_EXPECTED =
+	'a map of "providerID/modelID" to a number greater than or equal to 0';
 
 const COMPACT_MODEL_KEYS = new Set(["providerID", "id", "variant"]);
 
@@ -78,6 +90,33 @@ export function parseCompactModel(
 			...(variant !== undefined ? { variant: variant.trim() } : {}),
 		},
 	};
+}
+
+export function parseIdleCompactByModel(
+	value: unknown,
+): { ok: true; value: IdleCompactByModel } | { ok: false } {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		return { ok: false };
+	}
+	const record = value as Record<string, unknown>;
+	const parsed: IdleCompactByModel = {};
+	for (const rawKey of Object.keys(record)) {
+		const slash = rawKey.indexOf("/");
+		if (slash <= 0 || slash === rawKey.length - 1) return { ok: false };
+		const providerID = rawKey.slice(0, slash).trim();
+		const id = rawKey.slice(slash + 1).trim();
+		if (providerID.length === 0 || id.length === 0) return { ok: false };
+		const minutes = record[rawKey];
+		if (
+			typeof minutes !== "number" ||
+			!Number.isFinite(minutes) ||
+			minutes < 0
+		) {
+			return { ok: false };
+		}
+		parsed[`${providerID}/${id}`] = minutes;
+	}
+	return { ok: true, value: parsed };
 }
 
 const CONFIG_KEYS = new Set(Object.keys(DEFAULTS));
@@ -151,6 +190,11 @@ export function resolveOptions(raw: unknown): {
 	const warnTokens = numOrNull("warnTokens", "a positive number", (n) => n > 0);
 	const rearmPercent = num("rearmPercent", "a positive number", (n) => n > 0);
 	const rearmTokens = num("rearmTokens", "a positive number", (n) => n > 0);
+	const idleCompactMinutes = num(
+		"idleCompactMinutes",
+		"a number greater than or equal to 0",
+		(n) => n >= 0,
+	);
 
 	const windowValue = conf.windowTokens;
 	let windowTokens: number | null = DEFAULTS.windowTokens;
@@ -191,6 +235,30 @@ export function resolveOptions(raw: unknown): {
 		}
 	}
 
+	let idleCompactSubagents = DEFAULTS.idleCompactSubagents;
+	if (conf.idleCompactSubagents !== undefined) {
+		if (typeof conf.idleCompactSubagents === "boolean") {
+			idleCompactSubagents = conf.idleCompactSubagents;
+		} else {
+			problems.push({
+				key: "idleCompactSubagents",
+				message: `must be a boolean (got ${JSON.stringify(conf.idleCompactSubagents)})`,
+			});
+		}
+	}
+
+	let compactSubagents = DEFAULTS.compactSubagents;
+	if (conf.compactSubagents !== undefined) {
+		if (typeof conf.compactSubagents === "boolean") {
+			compactSubagents = conf.compactSubagents;
+		} else {
+			problems.push({
+				key: "compactSubagents",
+				message: `must be a boolean (got ${JSON.stringify(conf.compactSubagents)})`,
+			});
+		}
+	}
+
 	let compactModel: CompactModel = DEFAULTS.compactModel;
 	if (conf.compactModel !== undefined) {
 		const parsed = parseCompactModel(conf.compactModel);
@@ -200,6 +268,19 @@ export function resolveOptions(raw: unknown): {
 			problems.push({
 				key: "compactModel",
 				message: `must be ${COMPACT_MODEL_EXPECTED} (got ${JSON.stringify(conf.compactModel)})`,
+			});
+		}
+	}
+
+	let idleCompactByModel: IdleCompactByModel = {};
+	if (conf.idleCompactByModel !== undefined) {
+		const parsed = parseIdleCompactByModel(conf.idleCompactByModel);
+		if (parsed.ok) {
+			idleCompactByModel = parsed.value;
+		} else {
+			problems.push({
+				key: "idleCompactByModel",
+				message: `must be ${IDLE_COMPACT_BY_MODEL_EXPECTED} (got ${JSON.stringify(conf.idleCompactByModel)})`,
 			});
 		}
 	}
@@ -219,6 +300,10 @@ export function resolveOptions(raw: unknown): {
 			verbose,
 			message,
 			compactModel,
+			idleCompactMinutes,
+			idleCompactByModel,
+			idleCompactSubagents,
+			compactSubagents,
 		},
 		problems,
 	};

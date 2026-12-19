@@ -20,6 +20,13 @@ describe("resolveOptions", () => {
 			verbose: true,
 			message: "hi",
 			compactModel: { providerID: "acme", id: "fast", variant: "low" },
+			idleCompactMinutes: 2.5,
+			idleCompactByModel: {
+				" acme / fast ": 1,
+				"acme/team/tiny": 0,
+			},
+			idleCompactSubagents: true,
+			compactSubagents: true,
 		});
 		expect(problems).toEqual([]);
 		expect(options).toEqual({
@@ -31,6 +38,10 @@ describe("resolveOptions", () => {
 			verbose: true,
 			message: "hi",
 			compactModel: { providerID: "acme", id: "fast", variant: "low" },
+			idleCompactMinutes: 2.5,
+			idleCompactByModel: { "acme/fast": 1, "acme/team/tiny": 0 },
+			idleCompactSubagents: true,
+			compactSubagents: true,
 		});
 	});
 
@@ -163,6 +174,105 @@ describe("resolveOptions", () => {
 		expect(DEFAULTS.message).not.toMatch(/continuation message/i);
 		expect(DEFAULTS.message).not.toContain("opencode api");
 		expect(DEFAULTS.message).not.toContain("/api/session/");
+	});
+
+	test("idleCompactMinutes defaults to 5, accepts 0, and rejects negatives or non-numbers", () => {
+		expect(DEFAULTS.idleCompactMinutes).toBe(5);
+		expect(DEFAULTS.idleCompactByModel).toEqual({});
+		expect(resolveOptions(undefined).options.idleCompactMinutes).toBe(5);
+		expect(
+			resolveOptions({ idleCompactMinutes: 0 }).options.idleCompactMinutes,
+		).toBe(0);
+		expect(
+			resolveOptions({ idleCompactMinutes: 2.5 }).options.idleCompactMinutes,
+		).toBe(2.5);
+		for (const idleCompactMinutes of [
+			-1,
+			null,
+			"nope",
+			true,
+			Number.POSITIVE_INFINITY,
+			Number.NaN,
+		]) {
+			const resolved = resolveOptions({ idleCompactMinutes, warnTokens: 42 });
+			expect(resolved.options.idleCompactMinutes).toBe(5);
+			expect(resolved.options.warnTokens).toBe(42);
+			expect(resolved.problems.map((p) => p.key)).toEqual([
+				"idleCompactMinutes",
+			]);
+		}
+	});
+
+	test("idleCompactByModel validates provider/model keys and non-negative numbers", () => {
+		const resolved = resolveOptions({
+			idleCompactByModel: {
+				" acme / fast ": 0.5,
+				"other/team/tiny ": 3,
+			},
+		});
+		expect(resolved.problems).toEqual([]);
+		expect(resolved.options.idleCompactByModel).toEqual({
+			"acme/fast": 0.5,
+			"other/team/tiny": 3,
+		});
+
+		const invalid = [
+			null,
+			"acme/fast",
+			5,
+			[],
+			[{ "acme/fast": 1 }],
+			{ "": 1 },
+			{ acme: 1 },
+			{ "/fast": 1 },
+			{ "acme/": 1 },
+			{ " /fast": 1 },
+			{ "acme/ ": 1 },
+			{ "acme/fast": -1 },
+			{ "acme/fast": Number.POSITIVE_INFINITY },
+			{ "acme/fast": Number.NaN },
+			{ "acme/fast": "1" },
+			{ "acme/fast": null },
+			{ "acme/fast": true },
+			{ "acme/fast": 1, "acme/": 2 },
+		];
+		for (const idleCompactByModel of invalid) {
+			const bad = resolveOptions({ idleCompactByModel, warnTokens: 42 });
+			expect(bad.options.idleCompactByModel).toEqual({});
+			expect(bad.options.warnTokens).toBe(42);
+			expect(bad.problems.map((p) => p.key)).toEqual(["idleCompactByModel"]);
+		}
+	});
+
+	test("idleCompactSubagents defaults to false and rejects non-booleans", () => {
+		expect(DEFAULTS.idleCompactSubagents).toBe(false);
+		expect(resolveOptions(undefined).options.idleCompactSubagents).toBe(false);
+		expect(
+			resolveOptions({ idleCompactSubagents: true }).options
+				.idleCompactSubagents,
+		).toBe(true);
+		for (const idleCompactSubagents of ["true", 1, null, {}, [true]]) {
+			const resolved = resolveOptions({ idleCompactSubagents, warnTokens: 42 });
+			expect(resolved.options.idleCompactSubagents).toBe(false);
+			expect(resolved.options.warnTokens).toBe(42);
+			expect(resolved.problems.map((p) => p.key)).toEqual([
+				"idleCompactSubagents",
+			]);
+		}
+	});
+
+	test("compactSubagents defaults to false and rejects non-booleans", () => {
+		expect(DEFAULTS.compactSubagents).toBe(false);
+		expect(resolveOptions(undefined).options.compactSubagents).toBe(false);
+		expect(
+			resolveOptions({ compactSubagents: true }).options.compactSubagents,
+		).toBe(true);
+		for (const compactSubagents of ["true", 1, null, {}, [true]]) {
+			const resolved = resolveOptions({ compactSubagents, warnTokens: 42 });
+			expect(resolved.options.compactSubagents).toBe(false);
+			expect(resolved.options.warnTokens).toBe(42);
+			expect(resolved.problems.map((p) => p.key)).toEqual(["compactSubagents"]);
+		}
 	});
 
 	test("unknown keys and a non-object root are reported", () => {

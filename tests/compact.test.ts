@@ -494,4 +494,51 @@ describe("compact_context tool", () => {
 		expect(second.content).toContain("already pending");
 		expect(calls.switchModel).toEqual([{ sessionID: "s-1", model: FAST }]);
 	});
+
+	test("rejects subagent sessions by default before compact or prompt", async () => {
+		const { session, calls } = sessionDouble({ model: BIG });
+		const result = await compactContextTool(session, {
+			getSettings: () => ({ compactModel: null, compactSubagents: false }),
+			isSubagent: () => true,
+		}).execute({}, toolContext("sub-1"));
+
+		expect(calls.order).toEqual([]);
+		expect(calls.compact).toEqual([]);
+		expect(calls.prompt).toEqual([]);
+		expect(result.content).toContain("disabled for subagent sessions");
+	});
+
+	test("allows subagent compaction when compactSubagents is true", async () => {
+		const { session, calls } = sessionDouble({ model: BIG });
+		const result = await compactContextTool(session, {
+			getSettings: () => ({ compactModel: null, compactSubagents: true }),
+			isSubagent: () => true,
+		}).execute({}, toolContext("sub-1"));
+
+		expect(calls.compact).toEqual([{ sessionID: "sub-1" }]);
+		expect(calls.prompt).toEqual([
+			{ sessionID: "sub-1", text: "continue", delivery: "steer" },
+		]);
+		expect(result.content).toContain("Compaction requested");
+	});
+
+	test("root sessions and a failing subagent check keep the normal flow", async () => {
+		const root = sessionDouble({ model: BIG });
+		await compactContextTool(root.session, {
+			getSettings: () => ({ compactModel: null }),
+			isSubagent: () => false,
+		}).execute({}, toolContext("root-1"));
+		expect(root.calls.compact).toEqual([{ sessionID: "root-1" }]);
+		expect(root.calls.prompt).toHaveLength(1);
+
+		const failed = sessionDouble({ model: BIG });
+		await compactContextTool(failed.session, {
+			getSettings: () => ({ compactModel: null, compactSubagents: false }),
+			isSubagent: () => {
+				throw new Error("lookup boom");
+			},
+		}).execute({}, toolContext("unknown-1"));
+		expect(failed.calls.compact).toEqual([{ sessionID: "unknown-1" }]);
+		expect(failed.calls.prompt).toHaveLength(1);
+	});
 });

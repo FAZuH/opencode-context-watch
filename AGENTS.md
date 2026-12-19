@@ -4,7 +4,9 @@
 
 An OpenCode **V2** plugin that warns when a session's context window usage crosses
 a configurable threshold, injecting a synthetic user message so the model can
-prepare for compaction. V1 support is removed (see `docs/decisions/ADR-004-v2-only-rewrite.md`).
+prepare for compaction, and auto-compacts sessions idle longer than a
+configurable per-model timeout. V1 support is removed (see
+`docs/decisions/ADR-004-v2-only-rewrite.md`).
 
 ## Build Commands
 
@@ -76,7 +78,20 @@ hand-edit or delete it here; change it centrally and run
   models). The compact-model override reads the original model from
   `session.get` before switching and restores it from compaction events; those
   members are structural optional fields in `src/types.ts`, not package types.
-- `ctx.tool.transform` registers the `compact_context` tool with an empty input schema; it reads `context.sessionID`, then compacts and posts a `continue` steer prompt, returning `{ content }`. With `compactModel` set, it switches before compaction, restores on `session.compaction.ended`/`.failed`/admission failure, queues `continue` only after restore on ended, and never overrides host auto-compaction. A pending or in-flight override blocks a later `compact_context` call even after `compactModel` is cleared to `null`.
+- `ctx.tool.transform` registers the `compact_context` tool with an empty input schema; it reads `context.sessionID`, then compacts and posts a `continue` steer prompt, returning `{ content }`. With `compactModel` set, it switches before compaction, restores on `session.compaction.ended`/`.failed`/admission failure, queues `continue` only after restore on ended, and never overrides host auto-compaction. A pending or in-flight override blocks a later `compact_context` call even after `compactModel` is cleared to `null`. A subagent session (`parentID` non-empty) is rejected with `compact_context is disabled for subagent sessions.` before compacting/prompting unless `compactSubagents` is `true`; the shared cached `session.get` lookup is cleared on `session.deleted` and falls back to root on failure.
+- Idle auto-compaction additions (added 2026-12-18; live read-only
+  `GET /api/session` probe 2026-12-18 confirmed the list envelope
+  `{ data, cursor: { previous, next } }` (page size 50, base64 `next`),
+  numeric epoch-ms `time.idle`/`time.busy` (higher wins: busy > idle is busy,
+  idle > busy is idle, newly busy has busy but no idle), `archived` absent from
+  the 50 returned rows, and `model` with slash-capable `id` and optional
+  `variant`): `session.get` records may carry optional `parentID`;
+  `session.step.ended` carries `tokens`; execution events
+  `session.execution.succeeded/failed/interrupted/started` and
+  `session.inbox.enqueued` arrive on the event stream. The plugin does not use
+  `experimental.idle`, `session.idle`, `session.list`, or `ctx.storage` for
+  idle behavior. Idle compaction calls `ctx.session.compact({ sessionID })`
+  only, never `session.prompt`.
 
 ## Critical Implementation Notes
 
@@ -99,10 +114,51 @@ hand-edit or delete it here; change it centrally and run
   cannot leak into the first post-compaction request. A pending compact-model
   override is cleared once on `ended`/`failed`; `ended` restores the original
   model only if the session is still on the compact model (skipping a user's
-  later switch), then queues `continue` only if restore succeeds; `failed`
-  restores without continuing. `session.deleted` prunes the same state plus the
-  compacting mark and pending override; cleanup clears pending overrides and
-  best-effort restores.
+  later switch), then queues `continue` only if restore succeeds and the
+  override is not an idle no-continue override; `failed` restores without
+  continuing. `session.deleted` prunes the same state plus the compacting mark
+  and pending override; cleanup clears pending overrides and best-effort
+  restores.
+- Idle auto-compaction lives in `src/idle.ts` with memory-only state local to
+  one plugin setup (no `globalThis` runtime, no `session.list`, no storage, no
+  watermarks): restart/reload/cleanup drops timers and no historical sessions
+  are scheduled. Per-session context size is tracked from `session.step.ended`
+  as `input + output + cache.read + cache.write` excluding reasoning (missing
+  or malformed buckets are zero) and ignored while that session is compacting.
+  Only `session.execution.succeeded/failed/interrupted` schedule: cancelling
+  any old timer, bumping a per-session epoch, requiring context
+  `>= IDLE_COMPACT_MIN_TOKENS = 200_000` and effective timeout > 0
+  (`idleCompactByModel["providerID/id"]` winning even at 0 else
+  `idleCompactMinutes`, default 5; 0 disables), with a non-empty per-model map
+  requiring a resolvable `session.get` model (missing/failing/unresolvable
+  model skips scheduling and fire instead of assuming the global timeout; an
+  empty map uses the global timeout regardless of model), then arming one
+  `unref()`'d timer. `session.execution.started`, `session.inbox.enqueued`, busy/retry
+  `session.status`, and a `context` hook call cancel a pending timer.
+  `experimental.idle`/`session.idle` are not triggers. At fire, verify context
+  still `>= 200_000`, re-read the session with `session.get` (must exist),
+  skip busy/archived, skip subagent sessions (`parentID` non-empty direct or
+  `{ data }` envelope) unless `idleCompactSubagents` is true (default
+  false), and skip compacting/pending/in-flight sessions. Before admission clear
+  the tracked context, then call `session.compact` only, never
+  `session.prompt`. `session.compaction.started/ended/failed` and
+  `session.deleted` clear timer/context/epoch, so a failed compaction does not
+  retry until a later turn records a qualifying step. `compactModel` switches
+  before admission and stores pending `{ original, compact, continue: false }`
+  so a racing `ended` still restores; ended/failed restore without continuing,
+  and a switch/admission failure restores immediately without retry. Cleanup
+  clears all timers/context/in-flight state; an in-flight switch restores the
+  model and aborts. Manual `compact_context` behavior and its `continue`
+  prompt are unchanged.
+- `compactSubagents` (default `false`) is the separate normal-threshold gate:
+  a shared `src/subagent.ts` resolver caches `session.get` `parentID` checks
+  (direct or `{ data }` envelope; cleared on `session.deleted` and cleanup;
+  missing/failing lookup falls back to root). With `false`, the `context`
+  hook skips assess/warnings/lastWarned/verbose logs for subagents while keeping
+  usage/window tracking and compaction suppression, and `compact_context`
+  returns its disabled failure before compact/prompt. With `true`, subagents
+  behave like root sessions. Host threshold auto-compaction remains outside
+  plugin control. Distinct from `idleCompactSubagents`.
 - `ctx.session.get({ sessionID }).tokens` is the CUMULATIVE session total (it
   equals `session.usage.updated`), not the per-step context size. It is not a
   usable sample.
@@ -122,14 +178,21 @@ hand-edit or delete it here; change it centrally and run
   settings reads do not repeat those logs. `resolveOptions` also normalizes
   stored values, and `warnPercent` is persisted as a fraction.
 - `getSettings` returns the flat effective settings object, including `sidebar`
-  (default `true`) and `compactModel` (default `null`); `setSetting` accepts
+  (default `true`), `compactModel` (default `null`), `idleCompactMinutes`
+  (default `5`), `idleCompactByModel` (default `{}`),
+  `idleCompactSubagents` (default `false`), and `compactSubagents` (default
+  `false`); `setSetting` accepts
   strict types, returns `{ ok, error? }`, and emits `settingsChanged`
   `{ settings }` on success. `warnPercent`, `warnTokens`, and `windowTokens`
   accept `null` (disabling the band where applicable); `message` must be a
   non-empty string; `compactModel` is `null` or `{ providerID, id, variant? }`
   with non-empty providerID/id and optional non-empty variant, no extra keys;
   stored fields are trimmed. A stored `compactModel: null` clears an `options`
-  override.
+  override. `idleCompactMinutes` is a finite number `>= 0`; `idleCompactByModel`
+  is an object map of trimmed `"providerID/id"` keys (split on the first `/`,
+  both sides non-empty) to finite numbers `>= 0`, rejecting non-objects and
+  arrays. `idleCompactSubagents` and `compactSubagents` are booleans
+  (default `false`).
 - Sidebar visibility is the server `sidebar` setting. The TUI migrates legacy
   host storage `context-watch-view-v1` once (a hidden sidebar stays hidden) and
   marks it consumed (`shown = true`) after migration. `/context-watch` writes

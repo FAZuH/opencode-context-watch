@@ -69,6 +69,8 @@ interface Fix {
 	toolTransformFails?: boolean;
 	compactFails?: unknown;
 	sessionModel?: ModelRef;
+	parentIDs?: Record<string, string>;
+	sessionGetFails?: boolean;
 	noGet?: boolean;
 	noSwitchModel?: boolean;
 	switchModelFails?: (input: {
@@ -125,6 +127,7 @@ function fakeContext(fix: Fix = {}) {
 		order: string[];
 	} = { compact: [], prompt: [], switchModel: [], order: [] };
 	let currentModel = fix.sessionModel;
+	let getCalls = 0;
 
 	const ctx: PluginContext = {
 		options: fix.options,
@@ -165,7 +168,17 @@ function fakeContext(fix: Fix = {}) {
 			...(fix.noGet
 				? {}
 				: {
-						get: async () => ({ data: { model: currentModel } }),
+						get: async (input: { sessionID: string }) => {
+							getCalls += 1;
+							if (fix.sessionGetFails) throw new Error("session get boom");
+							const parentID = fix.parentIDs?.[input.sessionID];
+							return {
+								data: {
+									model: currentModel,
+									...(parentID ? { parentID } : {}),
+								},
+							};
+						},
 					}),
 			...(fix.noSwitchModel
 				? {}
@@ -271,6 +284,7 @@ function fakeContext(fix: Fix = {}) {
 		toolDefinition: () => toolDefinition,
 		toolDisposals: () => toolDisposals,
 		calls: () => calls,
+		getCalls: () => getCalls,
 		sessionModel: () => currentModel,
 		setSessionModel: (model: ModelRef | undefined) => {
 			currentModel = model;
@@ -579,6 +593,176 @@ describe("plugin setup", () => {
 		await fake.dispose();
 		expect(fake.aborted()).toBe(true);
 		expect(fake.disposals()).toBe(1);
+	});
+});
+
+describe("subagent threshold behavior", () => {
+	const OPTIONS = { warnPercent: 0.5 };
+
+	test("root sessions keep warnings and compact_context by default", async () => {
+		const fake = await start({
+			options: OPTIONS,
+			models: MODELS,
+			tool: true,
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		await fake.emit(stepEnded("root-1", { input: 60_000 }));
+		const messages = await fake.request({ sessionID: "root-1" });
+		expect(injectedText(messages)).toContain("60%");
+		const tool = fake.toolDefinition() as ToolDefinition;
+		const result = await tool.execute({}, { sessionID: "root-1" });
+		expect(fake.calls().compact).toEqual([{ sessionID: "root-1" }]);
+		expect(fake.calls().prompt).toEqual([
+			{ sessionID: "root-1", text: "continue", delivery: "steer" },
+		]);
+		expect(result.content).toContain("Compaction requested");
+	});
+
+	test("subagents skip warnings, verbose logs, and compact_context by default", async () => {
+		const log = spyOn(console, "log").mockImplementation(() => {});
+		try {
+			const fake = await start({
+				options: { warnPercent: 0.5, verbose: true },
+				models: MODELS,
+				tool: true,
+				parentIDs: { sub: "parent-1" },
+				sessionModel: { providerID: "acme", id: "big" },
+			});
+			await fake.emit(stepEnded("sub", { input: 60_000 }));
+			expect(await fake.request({ sessionID: "sub" })).toEqual([]);
+			expect(log).not.toHaveBeenCalled();
+
+			const tool = fake.toolDefinition() as ToolDefinition;
+			const result = await tool.execute({}, { sessionID: "sub" });
+			expect(result.content).toContain("disabled for subagent sessions");
+			expect(fake.calls().compact).toEqual([]);
+			expect(fake.calls().prompt).toEqual([]);
+			expect(fake.calls().switchModel).toEqual([]);
+
+			await fake.emit(stepEnded("root", { input: 60_000 }));
+			expect(await fake.request({ sessionID: "root" })).toHaveLength(1);
+		} finally {
+			log.mockRestore();
+		}
+	});
+
+	test("compactSubagents true enables subagent warnings and compact_context", async () => {
+		const fake = await start({
+			options: { warnPercent: 0.5, compactSubagents: true },
+			models: MODELS,
+			tool: true,
+			parentIDs: { sub: "parent-1" },
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		await fake.emit(stepEnded("sub", { input: 60_000 }));
+		const messages = await fake.request({ sessionID: "sub" });
+		expect(injectedText(messages)).toContain("60%");
+
+		const tool = fake.toolDefinition() as ToolDefinition;
+		const result = await tool.execute({}, { sessionID: "sub" });
+		expect(result.content).toContain("Compaction requested");
+		expect(fake.calls().compact).toEqual([{ sessionID: "sub" }]);
+		expect(fake.calls().prompt).toEqual([
+			{ sessionID: "sub", text: "continue", delivery: "steer" },
+		]);
+	});
+
+	test("live setSetting toggles subagent warnings and compact_context", async () => {
+		const fake = await start({
+			options: { warnPercent: 0.5, compactSubagents: false },
+			models: MODELS,
+			tool: true,
+			parentIDs: { sub: "parent-1" },
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		await fake.emit(stepEnded("sub", { input: 60_000 }));
+		expect(await fake.request({ sessionID: "sub" })).toEqual([]);
+		const tool = fake.toolDefinition() as ToolDefinition;
+		expect((await tool.execute({}, { sessionID: "sub" })).content).toContain(
+			"disabled for subagent sessions",
+		);
+		expect(fake.calls().compact).toEqual([]);
+		expect(fake.calls().prompt).toEqual([]);
+
+		writeSetting("compactSubagents", true);
+		expect(await fake.request({ sessionID: "sub" })).toHaveLength(1);
+		const allowed = await tool.execute({}, { sessionID: "sub" });
+		expect(allowed.content).toContain("Compaction requested");
+		expect(fake.calls().compact).toEqual([{ sessionID: "sub" }]);
+		expect(fake.calls().prompt).toHaveLength(1);
+
+		writeSetting("compactSubagents", false);
+		await fake.emit(stepEnded("sub", { input: 60_000 }));
+		expect(await fake.request({ sessionID: "sub" })).toEqual([]);
+	});
+
+	test("a missing or failing session.get falls back to root behavior", async () => {
+		const noGet = await start({
+			options: OPTIONS,
+			models: MODELS,
+			tool: true,
+			noGet: true,
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		await noGet.emit(stepEnded("root-no-get", { input: 60_000 }));
+		expect(await noGet.request({ sessionID: "root-no-get" })).toHaveLength(1);
+		const noGetTool = noGet.toolDefinition() as ToolDefinition;
+		await noGetTool.execute({}, { sessionID: "root-no-get" });
+		expect(noGet.calls().compact).toEqual([{ sessionID: "root-no-get" }]);
+
+		const failing = await start({
+			options: OPTIONS,
+			models: MODELS,
+			tool: true,
+			sessionGetFails: true,
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		await failing.emit(stepEnded("root-fail", { input: 60_000 }));
+		expect(await failing.request({ sessionID: "root-fail" })).toHaveLength(1);
+		const failingTool = failing.toolDefinition() as ToolDefinition;
+		await failingTool.execute({}, { sessionID: "root-fail" });
+		expect(failing.calls().compact).toEqual([{ sessionID: "root-fail" }]);
+	});
+
+	test("session.deleted clears the cached subagent lookup", async () => {
+		const parentIDs: Record<string, string> = { sub: "parent-1" };
+		const fake = await start({
+			options: OPTIONS,
+			models: MODELS,
+			parentIDs,
+		});
+		await fake.emit(stepEnded("sub", { input: 60_000 }));
+		expect(await fake.request({ sessionID: "sub" })).toEqual([]);
+		expect(fake.getCalls()).toBe(1);
+		expect(await fake.request({ sessionID: "sub" })).toEqual([]);
+		expect(fake.getCalls()).toBe(1);
+
+		Reflect.deleteProperty(parentIDs, "sub");
+		await fake.emit(sessionEvent("session.deleted", "sub"));
+		await fake.emit(stepEnded("sub", { input: 60_000 }));
+		expect(await fake.request({ sessionID: "sub" })).toHaveLength(1);
+		expect(fake.getCalls()).toBe(2);
+	});
+
+	test("idleCompactSubagents true does not enable threshold warnings or compact_context", async () => {
+		const fake = await start({
+			options: {
+				warnPercent: 0.5,
+				compactSubagents: false,
+				idleCompactSubagents: true,
+			},
+			models: MODELS,
+			tool: true,
+			parentIDs: { sub: "parent-1" },
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		await fake.emit(stepEnded("sub", { input: 60_000 }));
+		expect(await fake.request({ sessionID: "sub" })).toEqual([]);
+		const tool = fake.toolDefinition() as ToolDefinition;
+		const result = await tool.execute({}, { sessionID: "sub" });
+		expect(result.content).toContain("disabled for subagent sessions");
+		expect(fake.calls().compact).toEqual([]);
+		expect(fake.calls().prompt).toEqual([]);
 	});
 });
 

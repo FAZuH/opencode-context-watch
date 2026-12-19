@@ -22,6 +22,13 @@ const SETTINGS_SCHEMA = {
 			required: ["providerID", "id"],
 			additionalProperties: false,
 		},
+		idleCompactMinutes: { type: "number" },
+		idleCompactByModel: {
+			type: "object",
+			additionalProperties: { type: "number" },
+		},
+		idleCompactSubagents: { type: "boolean" },
+		compactSubagents: { type: "boolean" },
 	},
 	required: [
 		"sidebar",
@@ -33,6 +40,10 @@ const SETTINGS_SCHEMA = {
 		"verbose",
 		"message",
 		"compactModel",
+		"idleCompactMinutes",
+		"idleCompactByModel",
+		"idleCompactSubagents",
+		"compactSubagents",
 	],
 	additionalProperties: false,
 } as const;
