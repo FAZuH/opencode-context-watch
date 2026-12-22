@@ -25,6 +25,7 @@ const SETTINGS_SCHEMA = {
 		idleCompactMinutes: {
 			anyOf: [{ type: "number" }, { type: "string", enum: ["auto"] }],
 		},
+		idleCompactMinTokens: { type: "number" },
 		idleCompactByModel: {
 			type: "object",
 			additionalProperties: { type: "number" },
@@ -43,6 +44,7 @@ const SETTINGS_SCHEMA = {
 		"message",
 		"compactModel",
 		"idleCompactMinutes",
+		"idleCompactMinTokens",
 		"idleCompactByModel",
 		"idleCompactSubagents",
 		"compactSubagents",

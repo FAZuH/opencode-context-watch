@@ -23,6 +23,7 @@ describe("RPC contract", () => {
 		expect(output.properties.idleCompactMinutes).toEqual({
 			anyOf: [{ type: "number" }, { type: "string", enum: ["auto"] }],
 		});
+		expect(output.properties.idleCompactMinTokens).toEqual({ type: "number" });
 		expect(output.properties.idleCompactByModel).toEqual({
 			type: "object",
 			additionalProperties: { type: "number" },
@@ -30,6 +31,7 @@ describe("RPC contract", () => {
 		expect(output.properties.idleCompactSubagents).toEqual({ type: "boolean" });
 		expect(output.properties.compactSubagents).toEqual({ type: "boolean" });
 		expect(output.required).toContain("idleCompactMinutes");
+		expect(output.required).toContain("idleCompactMinTokens");
 		expect(output.required).toContain("idleCompactByModel");
 		expect(output.required).toContain("idleCompactSubagents");
 		expect(output.required).toContain("compactSubagents");
@@ -44,6 +46,9 @@ describe("RPC contract", () => {
 		expect(schema.properties.settings.properties.idleCompactMinutes).toBe(
 			Contract.methods.getSettings.output.properties.idleCompactMinutes,
 		);
+		expect(schema.properties.settings.properties.idleCompactMinTokens).toEqual({
+			type: "number",
+		});
 		expect(schema.properties.settings.properties.idleCompactByModel).toEqual({
 			type: "object",
 			additionalProperties: { type: "number" },

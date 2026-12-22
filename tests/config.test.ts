@@ -21,6 +21,7 @@ describe("resolveOptions", () => {
 			message: "hi",
 			compactModel: { providerID: "acme", id: "fast", variant: "low" },
 			idleCompactMinutes: 2.5,
+			idleCompactMinTokens: 1_000,
 			idleCompactByModel: {
 				" acme / fast ": 1,
 				"acme/team/tiny": 0,
@@ -39,6 +40,7 @@ describe("resolveOptions", () => {
 			message: "hi",
 			compactModel: { providerID: "acme", id: "fast", variant: "low" },
 			idleCompactMinutes: 2.5,
+			idleCompactMinTokens: 1_000,
 			idleCompactByModel: { "acme/fast": 1, "acme/team/tiny": 0 },
 			idleCompactSubagents: true,
 			compactSubagents: true,
@@ -202,6 +204,36 @@ describe("resolveOptions", () => {
 			expect(resolved.options.warnTokens).toBe(42);
 			expect(resolved.problems.map((p) => p.key)).toEqual([
 				"idleCompactMinutes",
+			]);
+		}
+	});
+
+	test("idleCompactMinTokens defaults to 200000, accepts 0 and positive numbers, and rejects the rest", () => {
+		expect(DEFAULTS.idleCompactMinTokens).toBe(200_000);
+		expect(resolveOptions(undefined).options.idleCompactMinTokens).toBe(
+			200_000,
+		);
+		expect(
+			resolveOptions({ idleCompactMinTokens: 0 }).options.idleCompactMinTokens,
+		).toBe(0);
+		expect(
+			resolveOptions({ idleCompactMinTokens: 1_000 }).options
+				.idleCompactMinTokens,
+		).toBe(1_000);
+		for (const idleCompactMinTokens of [
+			-1,
+			"1000",
+			"nope",
+			null,
+			true,
+			Number.POSITIVE_INFINITY,
+			Number.NaN,
+		]) {
+			const resolved = resolveOptions({ idleCompactMinTokens, warnTokens: 42 });
+			expect(resolved.options.idleCompactMinTokens).toBe(200_000);
+			expect(resolved.options.warnTokens).toBe(42);
+			expect(resolved.problems.map((p) => p.key)).toEqual([
+				"idleCompactMinTokens",
 			]);
 		}
 	});

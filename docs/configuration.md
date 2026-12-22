@@ -22,7 +22,8 @@ The settings file is `settings.json` in `$OPENCODE_CONTEXT_WATCH_STATE_HOME` whe
 | `sidebar` | `true` | Show the Context Watch section in the TUI sidebar. |
 | `compactModel` | `null` | Model to run compaction with, as `{ providerID, id, variant? }`. `null` compacts with the session's own model. |
 | `compactSubagents` | `false` | Let warnings and `compact_context` work in subagent sessions. |
-| `idleCompactMinutes` | `"auto"` | Minutes to wait, counted from when the last request was sent, before an idle session over 200,000 tokens compacts itself. `"auto"` waits 90% of the model's `cache.ttl`, or 4 minutes if the model has none. `0` turns idle compaction off. |
+| `idleCompactMinutes` | `"auto"` | Minutes to wait, counted from when the last request was sent, before an idle session at or above `idleCompactMinTokens` compacts itself. `"auto"` waits 90% of the model's `cache.ttl`, or 4 minutes if the model has none. `0` turns idle compaction off. |
+| `idleCompactMinTokens` | `200000` | Minimum context tokens a session must end a turn with before idle compaction can arm. Must be a finite number `>= 0`; `0` removes the floor. |
 | `idleCompactByModel` | `{}` | Per-model waits, keyed by `"providerID/modelID"`. Overrides `idleCompactMinutes` for that model. `0` turns idle compaction off for that model. |
 | `idleCompactSubagents` | `false` | Also idle-compact subagent sessions. |
 
@@ -39,3 +40,5 @@ Timers are kept in memory only. Restarting OpenCode drops any armed idle timer, 
 ## Idle compaction timing
 
 The wait counts from when the last model request was sent, not from when the turn ended. If a turn runs past the wait but the prompt cache is still alive, the session compacts as soon as the turn ends. If the cache has expired by then, it does not compact. A running background shell or subagent does not delay it. Only activity in the session itself cancels the timer.
+
+The sidebar and `idleStatus` report the effective floor as `minTokens` whether a timer armed or not. Changing `idleCompactMinTokens` at runtime cancels armed timers whose tracked context is below the new floor; timers still at or above it keep their deadline. Lowering the floor does not arm already-ended sessions; the next turn end arms normally.

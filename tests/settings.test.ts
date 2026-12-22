@@ -212,17 +212,20 @@ describe("readSettings", () => {
 
 	test("idle settings layer stored values over options over defaults", () => {
 		expect(readSettings(undefined).idleCompactMinutes).toBe("auto");
+		expect(readSettings(undefined).idleCompactMinTokens).toBe(200_000);
 		expect(readSettings(undefined).idleCompactByModel).toEqual({});
 		expect(readSettings(undefined).idleCompactSubagents).toBe(false);
 		expect(
 			readSettings({
 				idleCompactMinutes: 7,
+				idleCompactMinTokens: 700,
 				idleCompactByModel: { "acme/fast": 2 },
 				idleCompactSubagents: true,
 			}),
 		).toEqual({
 			...DEFAULT_SETTINGS,
 			idleCompactMinutes: 7,
+			idleCompactMinTokens: 700,
 			idleCompactByModel: { "acme/fast": 2 },
 			idleCompactSubagents: true,
 		});
@@ -230,6 +233,7 @@ describe("readSettings", () => {
 		writeRaw(
 			JSON.stringify({
 				idleCompactMinutes: 3,
+				idleCompactMinTokens: 400,
 				idleCompactByModel: { " acme / fast ": 1, "acme/tiny": 0 },
 				idleCompactSubagents: false,
 			}),
@@ -237,12 +241,14 @@ describe("readSettings", () => {
 		expect(
 			readSettings({
 				idleCompactMinutes: 8,
+				idleCompactMinTokens: 500,
 				idleCompactByModel: { "acme/fast": 9, "acme/big": 4 },
 				idleCompactSubagents: true,
 			}),
 		).toEqual({
 			...DEFAULT_SETTINGS,
 			idleCompactMinutes: 3,
+			idleCompactMinTokens: 400,
 			idleCompactByModel: { "acme/fast": 1, "acme/tiny": 0 },
 			idleCompactSubagents: false,
 		});
@@ -254,20 +260,26 @@ describe("readSettings", () => {
 			writeRaw(
 				JSON.stringify({
 					idleCompactMinutes: -1,
+					idleCompactMinTokens: -1,
 					idleCompactByModel: { "acme/": 1 },
 					idleCompactSubagents: "yes",
 				}),
 			);
 			const settings = readSettings({
 				idleCompactMinutes: 2,
+				idleCompactMinTokens: 500,
 				idleCompactByModel: { "acme/fast": 1 },
 				idleCompactSubagents: true,
 			});
 			expect(settings.idleCompactMinutes).toBe(2);
+			expect(settings.idleCompactMinTokens).toBe(500);
 			expect(settings.idleCompactByModel).toEqual({ "acme/fast": 1 });
 			expect(settings.idleCompactSubagents).toBe(true);
 			const messages = error.mock.calls.map((call) => String(call[0]));
 			expect(messages.some((m) => m.includes("idleCompactMinutes"))).toBe(true);
+			expect(messages.some((m) => m.includes("idleCompactMinTokens"))).toBe(
+				true,
+			);
 			expect(messages.some((m) => m.includes("idleCompactByModel"))).toBe(true);
 			expect(messages.some((m) => m.includes("idleCompactSubagents"))).toBe(
 				true,
@@ -526,6 +538,16 @@ describe("validateSetting", () => {
 			key: "idleCompactMinutes",
 			value: 2.5,
 		});
+		expect(validateSetting("idleCompactMinTokens", 0)).toEqual({
+			ok: true,
+			key: "idleCompactMinTokens",
+			value: 0,
+		});
+		expect(validateSetting("idleCompactMinTokens", 1_000)).toEqual({
+			ok: true,
+			key: "idleCompactMinTokens",
+			value: 1_000,
+		});
 		expect(
 			validateSetting("idleCompactByModel", {
 				" acme / fast ": 1,
@@ -559,6 +581,24 @@ describe("validateSetting", () => {
 		]) {
 			expect(validateSetting("idleCompactMinutes", value)).toEqual(
 				minutesError,
+			);
+		}
+
+		const minTokensError: SettingValidation = {
+			ok: false,
+			error: "idleCompactMinTokens must be a number greater than or equal to 0",
+		};
+		for (const value of [
+			undefined,
+			-1,
+			"1000",
+			null,
+			true,
+			Number.POSITIVE_INFINITY,
+			Number.NaN,
+		]) {
+			expect(validateSetting("idleCompactMinTokens", value)).toEqual(
+				minTokensError,
 			);
 		}
 
@@ -673,12 +713,14 @@ describe("setSetting", () => {
 			idleCompactByModel: { "acme/fast": 1 },
 		});
 		expect(setSetting("idleCompactMinutes", 0)).toEqual({ ok: true });
+		expect(setSetting("idleCompactMinTokens", 1_000)).toEqual({ ok: true });
 		expect(setSetting("idleCompactSubagents", true)).toEqual({ ok: true });
 		expect(setSetting("compactSubagents", true)).toEqual({ ok: true });
 		expect(setSetting("sidebar", false)).toEqual({ ok: true });
 		expect(readSettings(undefined)).toEqual({
 			...DEFAULT_SETTINGS,
 			idleCompactMinutes: 0,
+			idleCompactMinTokens: 1_000,
 			idleCompactByModel: { "acme/fast": 1 },
 			idleCompactSubagents: true,
 			compactSubagents: true,
@@ -687,6 +729,7 @@ describe("setSetting", () => {
 		expect(JSON.parse(readFileSync(settingsFile(), "utf8"))).toEqual({
 			sidebar: false,
 			idleCompactMinutes: 0,
+			idleCompactMinTokens: 1_000,
 			idleCompactByModel: { "acme/fast": 1 },
 			idleCompactSubagents: true,
 			compactSubagents: true,
