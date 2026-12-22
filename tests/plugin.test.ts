@@ -1,9 +1,20 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import plugin from "../src/index";
+import {
+	DEFAULT_SETTINGS,
+	type readSettings,
+	settingsFile,
+	setSetting as writeSetting,
+} from "../src/settings";
 import type {
 	ContextEvent,
 	ContextMessage,
 	ModelInfo,
+	ModelRef,
 	PluginContext,
 	PluginEvent,
 	StepTokens,
@@ -14,6 +25,25 @@ const MODELS: ModelInfo[] = [
 	{ id: "big", providerID: "acme", limit: { context: 100_000 } },
 	{ id: "tiny", providerID: "acme" },
 ];
+
+let stateDir: string | undefined;
+let previousStateHome: string | undefined;
+
+beforeEach(() => {
+	stateDir = mkdtempSync(join(tmpdir(), "context-watch-plugin-"));
+	previousStateHome = process.env.OPENCODE_CONTEXT_WATCH_STATE_HOME;
+	process.env.OPENCODE_CONTEXT_WATCH_STATE_HOME = stateDir;
+});
+
+afterEach(() => {
+	if (previousStateHome === undefined) {
+		Reflect.deleteProperty(process.env, "OPENCODE_CONTEXT_WATCH_STATE_HOME");
+	} else {
+		process.env.OPENCODE_CONTEXT_WATCH_STATE_HOME = previousStateHome;
+	}
+	if (stateDir) rmSync(stateDir, { recursive: true, force: true });
+	stateDir = undefined;
+});
 
 const stepEnded = (sessionID: string, tokens: StepTokens): PluginEvent => ({
 	type: "session.step.ended",
@@ -38,7 +68,16 @@ interface Fix {
 	tool?: boolean;
 	toolTransformFails?: boolean;
 	compactFails?: unknown;
-	sessionModel?: { id: string; providerID: string };
+	sessionModel?: ModelRef;
+	parentIDs?: Record<string, string>;
+	sessionGetFails?: boolean;
+	noGet?: boolean;
+	noSwitchModel?: boolean;
+	switchModelFails?: (input: {
+		sessionID: string;
+		model: ModelRef;
+	}) => unknown;
+	promptFails?: unknown;
 }
 
 interface StatusResult {
@@ -55,9 +94,18 @@ interface StatusResult {
 	};
 }
 
-interface ChangedEvent {
-	sessionID: string;
-	status: { tokens?: number };
+interface EmittedEvent {
+	type: string;
+	data: {
+		sessionID?: string;
+		status?: { tokens?: number };
+		settings?: Record<string, unknown>;
+	};
+}
+
+interface SettingsResult {
+	ok: boolean;
+	error?: string;
 }
 
 function fakeContext(fix: Fix = {}) {
@@ -67,14 +115,19 @@ function fakeContext(fix: Fix = {}) {
 	let hooks: ((event: ContextEvent) => void)[] = [];
 	let disposals = 0;
 	let statusHandler: ((input: unknown) => Promise<unknown>) | undefined;
-	const emits: { type: string; data: ChangedEvent }[] = [];
+	let getSettingsHandler: ((input: unknown) => Promise<unknown>) | undefined;
+	let setSettingHandler: ((input: unknown) => Promise<unknown>) | undefined;
+	const emits: EmittedEvent[] = [];
 	let toolDefinition: ToolDefinition | undefined;
 	let toolDisposals = 0;
 	const calls: {
 		compact: unknown[];
 		prompt: unknown[];
+		switchModel: unknown[];
 		order: string[];
-	} = { compact: [], prompt: [], order: [] };
+	} = { compact: [], prompt: [], switchModel: [], order: [] };
+	let currentModel = fix.sessionModel;
+	let getCalls = 0;
 
 	const ctx: PluginContext = {
 		options: fix.options,
@@ -89,10 +142,12 @@ function fakeContext(fix: Fix = {}) {
 					rpc: {
 						register: async (_contract, handlers) => {
 							statusHandler = handlers.status;
+							getSettingsHandler = handlers.getSettings;
+							setSettingHandler = handlers.setSetting;
 							return {
 								events: {
 									emit: async (type: string, data: unknown) => {
-										emits.push({ type, data: data as ChangedEvent });
+										emits.push({ type, data: data as EmittedEvent["data"] });
 									},
 								},
 							};
@@ -110,7 +165,34 @@ function fakeContext(fix: Fix = {}) {
 					},
 				};
 			},
-			get: async () => ({ data: { model: fix.sessionModel } }),
+			...(fix.noGet
+				? {}
+				: {
+						get: async (input: { sessionID: string }) => {
+							getCalls += 1;
+							if (fix.sessionGetFails) throw new Error("session get boom");
+							const parentID = fix.parentIDs?.[input.sessionID];
+							return {
+								data: {
+									model: currentModel,
+									...(parentID ? { parentID } : {}),
+								},
+							};
+						},
+					}),
+			...(fix.noSwitchModel
+				? {}
+				: {
+						switchModel: async (input) => {
+							calls.switchModel.push(input);
+							calls.order.push(
+								`switchModel:${input.model.providerID}/${input.model.id}`,
+							);
+							const failure = fix.switchModelFails?.(input);
+							if (failure !== undefined) throw failure;
+							currentModel = input.model;
+						},
+					}),
 			compact: async (input) => {
 				calls.compact.push(input);
 				calls.order.push("compact");
@@ -119,6 +201,7 @@ function fakeContext(fix: Fix = {}) {
 			prompt: async (input) => {
 				calls.prompt.push(input);
 				calls.order.push("prompt");
+				if (fix.promptFails !== undefined) throw fix.promptFails;
 			},
 		},
 		...(fix.tool
@@ -187,12 +270,25 @@ function fakeContext(fix: Fix = {}) {
 			if (!statusHandler) throw new Error("no status handler registered");
 			return (await statusHandler({ sessionID })) as StatusResult;
 		},
+		getSettings: async (): Promise<ReturnType<typeof readSettings>> => {
+			if (!getSettingsHandler) throw new Error("no getSettings handler");
+			return (await getSettingsHandler({})) as ReturnType<typeof readSettings>;
+		},
+		setSetting: async (input: unknown): Promise<SettingsResult> => {
+			if (!setSettingHandler) throw new Error("no setSetting handler");
+			return (await setSettingHandler(input)) as SettingsResult;
+		},
 		emits: () => emits,
 		disposals: () => disposals,
 		aborted: () => signal?.aborted === true,
 		toolDefinition: () => toolDefinition,
 		toolDisposals: () => toolDisposals,
 		calls: () => calls,
+		getCalls: () => getCalls,
+		sessionModel: () => currentModel,
+		setSessionModel: (model: ModelRef | undefined) => {
+			currentModel = model;
+		},
 	};
 }
 
@@ -421,19 +517,24 @@ describe("plugin setup", () => {
 		}
 	});
 
-	test("config problems are logged and the good keys still apply", async () => {
+	test("config problems are logged once and the good keys still apply", async () => {
 		const error = spyOn(console, "error").mockImplementation(() => {});
 		try {
 			const fake = await start({
 				options: { warnPercent: "nope", warnTokens: 1_000, bogus: 1 },
 				models: MODELS,
+				rpc: true,
 			});
 			expect(error.mock.calls.map((call) => String(call[0]))).toEqual([
 				'[context-watch] bogus: unknown option "bogus" (ignored)',
 				'[context-watch] warnPercent: must be a number greater than 0 and at most 100 or null (got "nope")',
 			]);
+			expect(error.mock.calls.length).toBe(2);
 			await fake.emit(stepEnded("s1", { input: 1_500 }));
 			expect(await fake.request({ sessionID: "s1" })).toHaveLength(1);
+			await fake.status("s1");
+			await fake.getSettings();
+			expect(error.mock.calls.length).toBe(2);
 		} finally {
 			error.mockRestore();
 		}
@@ -495,6 +596,176 @@ describe("plugin setup", () => {
 	});
 });
 
+describe("subagent threshold behavior", () => {
+	const OPTIONS = { warnPercent: 0.5 };
+
+	test("root sessions keep warnings and compact_context by default", async () => {
+		const fake = await start({
+			options: OPTIONS,
+			models: MODELS,
+			tool: true,
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		await fake.emit(stepEnded("root-1", { input: 60_000 }));
+		const messages = await fake.request({ sessionID: "root-1" });
+		expect(injectedText(messages)).toContain("60%");
+		const tool = fake.toolDefinition() as ToolDefinition;
+		const result = await tool.execute({}, { sessionID: "root-1" });
+		expect(fake.calls().compact).toEqual([{ sessionID: "root-1" }]);
+		expect(fake.calls().prompt).toEqual([
+			{ sessionID: "root-1", text: "continue", delivery: "steer" },
+		]);
+		expect(result.content).toContain("Compaction requested");
+	});
+
+	test("subagents skip warnings, verbose logs, and compact_context by default", async () => {
+		const log = spyOn(console, "log").mockImplementation(() => {});
+		try {
+			const fake = await start({
+				options: { warnPercent: 0.5, verbose: true },
+				models: MODELS,
+				tool: true,
+				parentIDs: { sub: "parent-1" },
+				sessionModel: { providerID: "acme", id: "big" },
+			});
+			await fake.emit(stepEnded("sub", { input: 60_000 }));
+			expect(await fake.request({ sessionID: "sub" })).toEqual([]);
+			expect(log).not.toHaveBeenCalled();
+
+			const tool = fake.toolDefinition() as ToolDefinition;
+			const result = await tool.execute({}, { sessionID: "sub" });
+			expect(result.content).toContain("disabled for subagent sessions");
+			expect(fake.calls().compact).toEqual([]);
+			expect(fake.calls().prompt).toEqual([]);
+			expect(fake.calls().switchModel).toEqual([]);
+
+			await fake.emit(stepEnded("root", { input: 60_000 }));
+			expect(await fake.request({ sessionID: "root" })).toHaveLength(1);
+		} finally {
+			log.mockRestore();
+		}
+	});
+
+	test("compactSubagents true enables subagent warnings and compact_context", async () => {
+		const fake = await start({
+			options: { warnPercent: 0.5, compactSubagents: true },
+			models: MODELS,
+			tool: true,
+			parentIDs: { sub: "parent-1" },
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		await fake.emit(stepEnded("sub", { input: 60_000 }));
+		const messages = await fake.request({ sessionID: "sub" });
+		expect(injectedText(messages)).toContain("60%");
+
+		const tool = fake.toolDefinition() as ToolDefinition;
+		const result = await tool.execute({}, { sessionID: "sub" });
+		expect(result.content).toContain("Compaction requested");
+		expect(fake.calls().compact).toEqual([{ sessionID: "sub" }]);
+		expect(fake.calls().prompt).toEqual([
+			{ sessionID: "sub", text: "continue", delivery: "steer" },
+		]);
+	});
+
+	test("live setSetting toggles subagent warnings and compact_context", async () => {
+		const fake = await start({
+			options: { warnPercent: 0.5, compactSubagents: false },
+			models: MODELS,
+			tool: true,
+			parentIDs: { sub: "parent-1" },
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		await fake.emit(stepEnded("sub", { input: 60_000 }));
+		expect(await fake.request({ sessionID: "sub" })).toEqual([]);
+		const tool = fake.toolDefinition() as ToolDefinition;
+		expect((await tool.execute({}, { sessionID: "sub" })).content).toContain(
+			"disabled for subagent sessions",
+		);
+		expect(fake.calls().compact).toEqual([]);
+		expect(fake.calls().prompt).toEqual([]);
+
+		writeSetting("compactSubagents", true);
+		expect(await fake.request({ sessionID: "sub" })).toHaveLength(1);
+		const allowed = await tool.execute({}, { sessionID: "sub" });
+		expect(allowed.content).toContain("Compaction requested");
+		expect(fake.calls().compact).toEqual([{ sessionID: "sub" }]);
+		expect(fake.calls().prompt).toHaveLength(1);
+
+		writeSetting("compactSubagents", false);
+		await fake.emit(stepEnded("sub", { input: 60_000 }));
+		expect(await fake.request({ sessionID: "sub" })).toEqual([]);
+	});
+
+	test("a missing or failing session.get falls back to root behavior", async () => {
+		const noGet = await start({
+			options: OPTIONS,
+			models: MODELS,
+			tool: true,
+			noGet: true,
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		await noGet.emit(stepEnded("root-no-get", { input: 60_000 }));
+		expect(await noGet.request({ sessionID: "root-no-get" })).toHaveLength(1);
+		const noGetTool = noGet.toolDefinition() as ToolDefinition;
+		await noGetTool.execute({}, { sessionID: "root-no-get" });
+		expect(noGet.calls().compact).toEqual([{ sessionID: "root-no-get" }]);
+
+		const failing = await start({
+			options: OPTIONS,
+			models: MODELS,
+			tool: true,
+			sessionGetFails: true,
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		await failing.emit(stepEnded("root-fail", { input: 60_000 }));
+		expect(await failing.request({ sessionID: "root-fail" })).toHaveLength(1);
+		const failingTool = failing.toolDefinition() as ToolDefinition;
+		await failingTool.execute({}, { sessionID: "root-fail" });
+		expect(failing.calls().compact).toEqual([{ sessionID: "root-fail" }]);
+	});
+
+	test("session.deleted clears the cached subagent lookup", async () => {
+		const parentIDs: Record<string, string> = { sub: "parent-1" };
+		const fake = await start({
+			options: OPTIONS,
+			models: MODELS,
+			parentIDs,
+		});
+		await fake.emit(stepEnded("sub", { input: 60_000 }));
+		expect(await fake.request({ sessionID: "sub" })).toEqual([]);
+		expect(fake.getCalls()).toBe(1);
+		expect(await fake.request({ sessionID: "sub" })).toEqual([]);
+		expect(fake.getCalls()).toBe(1);
+
+		Reflect.deleteProperty(parentIDs, "sub");
+		await fake.emit(sessionEvent("session.deleted", "sub"));
+		await fake.emit(stepEnded("sub", { input: 60_000 }));
+		expect(await fake.request({ sessionID: "sub" })).toHaveLength(1);
+		expect(fake.getCalls()).toBe(2);
+	});
+
+	test("idleCompactSubagents true does not enable threshold warnings or compact_context", async () => {
+		const fake = await start({
+			options: {
+				warnPercent: 0.5,
+				compactSubagents: false,
+				idleCompactSubagents: true,
+			},
+			models: MODELS,
+			tool: true,
+			parentIDs: { sub: "parent-1" },
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		await fake.emit(stepEnded("sub", { input: 60_000 }));
+		expect(await fake.request({ sessionID: "sub" })).toEqual([]);
+		const tool = fake.toolDefinition() as ToolDefinition;
+		const result = await tool.execute({}, { sessionID: "sub" });
+		expect(result.content).toContain("disabled for subagent sessions");
+		expect(fake.calls().compact).toEqual([]);
+		expect(fake.calls().prompt).toEqual([]);
+	});
+});
+
 describe("status RPC", () => {
 	const OPTIONS = {
 		warnPercent: 0.8,
@@ -553,7 +824,7 @@ describe("status RPC", () => {
 		await fake.emit(stepEnded("s1", { input: 90_000 }));
 		expect(fake.emits()).toHaveLength(1);
 		expect(fake.emits()[0]?.type).toBe("changed");
-		expect(fake.emits()[0]?.data.status.tokens).toBe(90_000);
+		expect(fake.emits()[0]?.data.status?.tokens).toBe(90_000);
 	});
 
 	test("compaction marks the status and clears the sample at the end", async () => {
@@ -587,9 +858,163 @@ describe("status RPC", () => {
 	});
 });
 
-describe("compact_context registration", () => {
-	const CONTINUATION = "Resume the task from the summary.";
+describe("settings RPC and live settings", () => {
+	const OPTIONS = {
+		warnPercent: 0.5,
+		warnTokens: 10_000_000,
+	};
 
+	test("stored settings override ctx.options and reload without a restart", async () => {
+		const fake = await start({ options: OPTIONS, models: MODELS });
+		await fake.emit(stepEnded("s1", { input: 90_000 }));
+		expect(await fake.request({ sessionID: "s1" })).toHaveLength(1);
+		expect(existsSync(settingsFile())).toBe(false);
+
+		expect(writeSetting("warnPercent", 0.95)).toEqual({ ok: true });
+		expect(await fake.request({ sessionID: "s1" })).toEqual([]);
+
+		expect(writeSetting("warnPercent", 0.2)).toEqual({ ok: true });
+		expect(await fake.request({ sessionID: "s1" })).toHaveLength(1);
+	});
+
+	test("stored settings are read before the first edit without a restart", async () => {
+		writeSetting("warnPercent", 0.95);
+		const fake = await start({ options: OPTIONS, models: MODELS });
+		await fake.emit(stepEnded("s1", { input: 90_000 }));
+		expect(await fake.request({ sessionID: "s1" })).toEqual([]);
+	});
+
+	test("status reads settings fresh on every call", async () => {
+		const fake = await start({ options: OPTIONS, models: MODELS, rpc: true });
+		expect((await fake.status("s1")).status?.warnPercent).toBe(0.5);
+		writeSetting("warnPercent", 0.6);
+		expect((await fake.status("s1")).status?.warnPercent).toBe(0.6);
+	});
+
+	test("clearing windowTokens falls back to the model window in status", async () => {
+		const fake = await start({
+			options: { warnPercent: 0.8, windowTokens: 1_000_000 },
+			models: MODELS,
+			rpc: true,
+		});
+		await fake.emit(stepEnded("s1", { input: 90_000 }));
+		await fake.request({ sessionID: "s1" });
+		const before = await fake.status("s1");
+		expect(before.status?.window).toBe(1_000_000);
+		expect(before.status?.percent).toBe(9);
+		expect(before.status?.over).toBe(false);
+
+		expect(writeSetting("windowTokens", null)).toEqual({ ok: true });
+		const after = await fake.status("s1");
+		expect(after.status?.window).toBe(100_000);
+		expect(after.status?.percent).toBe(90);
+		expect(after.status?.over).toBe(true);
+	});
+
+	test("getSettings returns the flat effective settings object", async () => {
+		writeSetting("sidebar", false);
+		writeSetting("verbose", true);
+		const fake = await start({
+			options: { warnPercent: 77, warnTokens: 250 },
+			models: MODELS,
+			rpc: true,
+		});
+		expect(await fake.getSettings()).toEqual({
+			...DEFAULT_SETTINGS,
+			warnPercent: 0.77,
+			warnTokens: 250,
+			sidebar: false,
+			verbose: true,
+		});
+	});
+
+	test("setSetting persists, changes getSettings, and emits settingsChanged", async () => {
+		const fake = await start({ models: MODELS, rpc: true });
+		expect(await fake.getSettings()).toEqual(DEFAULT_SETTINGS);
+
+		expect(await fake.setSetting({ key: "sidebar", value: false })).toEqual({
+			ok: true,
+		});
+		expect((await fake.getSettings()).sidebar).toBe(false);
+		expect(existsSync(settingsFile())).toBe(true);
+		expect(fake.emits()).toEqual([
+			{
+				type: "settingsChanged",
+				data: { settings: { ...DEFAULT_SETTINGS, sidebar: false } },
+			},
+		]);
+	});
+
+	test("setSetting preserves other stored settings", async () => {
+		writeSetting("sidebar", false);
+		const fake = await start({ models: MODELS, rpc: true });
+		expect(await fake.setSetting({ key: "warnPercent", value: 77 })).toEqual({
+			ok: true,
+		});
+		const settings = await fake.getSettings();
+		expect(settings.sidebar).toBe(false);
+		expect(settings.warnPercent).toBe(0.77);
+	});
+
+	test("setSetting persists compactModel and clears it to null", async () => {
+		const fake = await start({ models: MODELS, rpc: true });
+		const model = { providerID: "acme", id: "fast", variant: "low" };
+		expect(
+			await fake.setSetting({ key: "compactModel", value: model }),
+		).toEqual({ ok: true });
+		expect((await fake.getSettings()).compactModel).toEqual(model);
+		expect(fake.emits()).toEqual([
+			{
+				type: "settingsChanged",
+				data: { settings: { ...DEFAULT_SETTINGS, compactModel: model } },
+			},
+		]);
+
+		expect(await fake.setSetting({ key: "compactModel", value: null })).toEqual(
+			{ ok: true },
+		);
+		expect((await fake.getSettings()).compactModel).toBeNull();
+		expect(fake.emits()[1]).toEqual({
+			type: "settingsChanged",
+			data: { settings: { ...DEFAULT_SETTINGS, compactModel: null } },
+		});
+	});
+
+	test("setSetting rejects invalid keys and values without writing or emitting", async () => {
+		const fake = await start({ models: MODELS, rpc: true });
+		expect(await fake.setSetting({ key: "bogus", value: true })).toEqual({
+			ok: false,
+			error: 'unknown setting "bogus"',
+		});
+		expect(await fake.setSetting({ key: "verbose", value: "yes" })).toEqual({
+			ok: false,
+			error: "verbose must be a boolean",
+		});
+		expect(await fake.setSetting({ key: "warnPercent", value: 200 })).toEqual({
+			ok: false,
+			error:
+				"warnPercent must be a number greater than 0 and at most 100 or null",
+		});
+		expect(await fake.setSetting({ key: "message", value: "  " })).toEqual({
+			ok: false,
+			error: "message must be a non-empty string",
+		});
+		expect(
+			await fake.setSetting({
+				key: "compactModel",
+				value: { providerID: "acme" },
+			}),
+		).toEqual({
+			ok: false,
+			error:
+				"compactModel must be a model ref with non-empty providerID and id and optional non-empty variant, or null",
+		});
+		expect(existsSync(settingsFile())).toBe(false);
+		expect(fake.emits()).toEqual([]);
+	});
+});
+
+describe("compact_context registration", () => {
 	test("setup registers the tool and disposes it on cleanup", async () => {
 		const fake = await start({ tool: true, models: MODELS });
 		expect(fake.toolDefinition()?.name).toBe("compact_context");
@@ -601,16 +1026,13 @@ describe("compact_context registration", () => {
 	test("the registered tool resolves the session from the execute context", async () => {
 		const fake = await start({ tool: true, models: MODELS });
 		const tool = fake.toolDefinition() as ToolDefinition;
-		const result = await tool.execute(
-			{ message: CONTINUATION },
-			{ sessionID: "s-9" },
-		);
+		const result = await tool.execute({}, { sessionID: "s-9" });
 
 		expect(fake.calls().compact).toEqual([{ sessionID: "s-9" }]);
 		expect(fake.calls().prompt).toEqual([
 			{
 				sessionID: "s-9",
-				text: CONTINUATION,
+				text: "continue",
 				delivery: "steer",
 			},
 		]);
@@ -628,10 +1050,7 @@ describe("compact_context registration", () => {
 			compactFails: conflict,
 		});
 		const tool = fake.toolDefinition() as ToolDefinition;
-		const result = await tool.execute(
-			{ message: CONTINUATION },
-			{ sessionID: "s-9" },
-		);
+		const result = await tool.execute({}, { sessionID: "s-9" });
 
 		expect(fake.calls().prompt).toEqual([]);
 		expect(result.content).toContain("already pending");
@@ -668,5 +1087,412 @@ describe("compact_context registration", () => {
 		await drain();
 		expect(fake.aborted()).toBe(true);
 		expect(fake.toolDisposals()).toBe(1);
+	});
+});
+
+describe("compact model override", () => {
+	const BIG: ModelRef = { providerID: "acme", id: "big" };
+	const FAST: ModelRef = { providerID: "acme", id: "fast" };
+	const COMPACT_OPTIONS = { compactModel: FAST };
+
+	test("switches to the compact model before compact and restores then continues on ended", async () => {
+		const fake = await start({
+			tool: true,
+			models: MODELS,
+			options: COMPACT_OPTIONS,
+			sessionModel: BIG,
+		});
+		const tool = fake.toolDefinition() as ToolDefinition;
+		const result = await tool.execute({}, { sessionID: "s-1" });
+
+		expect(fake.calls().switchModel).toEqual([
+			{ sessionID: "s-1", model: FAST },
+		]);
+		expect(fake.calls().compact).toEqual([{ sessionID: "s-1" }]);
+		expect(fake.calls().prompt).toEqual([]);
+		expect(fake.calls().order).toEqual(["switchModel:acme/fast", "compact"]);
+		expect(result.content).toContain("Compaction requested");
+
+		await fake.emit(sessionEvent("session.compaction.ended", "s-1"));
+
+		expect(fake.calls().switchModel).toEqual([
+			{ sessionID: "s-1", model: FAST },
+			{ sessionID: "s-1", model: BIG },
+		]);
+		expect(fake.calls().prompt).toEqual([
+			{ sessionID: "s-1", text: "continue", delivery: "steer" },
+		]);
+		expect(fake.calls().order).toEqual([
+			"switchModel:acme/fast",
+			"compact",
+			"switchModel:acme/big",
+			"prompt",
+		]);
+
+		await fake.emit(sessionEvent("session.compaction.ended", "s-1"));
+		expect(fake.calls().switchModel).toHaveLength(2);
+		expect(fake.calls().prompt).toHaveLength(1);
+	});
+
+	test("compaction.failed restores the original model and never continues", async () => {
+		const fake = await start({
+			tool: true,
+			models: MODELS,
+			options: COMPACT_OPTIONS,
+			sessionModel: BIG,
+		});
+		const tool = fake.toolDefinition() as ToolDefinition;
+		await tool.execute({}, { sessionID: "s-1" });
+		await fake.emit(sessionEvent("session.compaction.failed", "s-1"));
+
+		expect(fake.calls().switchModel).toEqual([
+			{ sessionID: "s-1", model: FAST },
+			{ sessionID: "s-1", model: BIG },
+		]);
+		expect(fake.calls().prompt).toEqual([]);
+
+		await fake.emit(sessionEvent("session.compaction.ended", "s-1"));
+		expect(fake.calls().switchModel).toHaveLength(2);
+		expect(fake.calls().prompt).toEqual([]);
+	});
+
+	test("an admission conflict restores the original model immediately", async () => {
+		const conflict = Object.assign(new Error("busy"), {
+			_tag: "CompactionConflictError",
+		});
+		const fake = await start({
+			tool: true,
+			models: MODELS,
+			options: COMPACT_OPTIONS,
+			sessionModel: BIG,
+			compactFails: conflict,
+		});
+		const tool = fake.toolDefinition() as ToolDefinition;
+		const result = await tool.execute({}, { sessionID: "s-1" });
+
+		expect(fake.calls().switchModel).toEqual([
+			{ sessionID: "s-1", model: FAST },
+			{ sessionID: "s-1", model: BIG },
+		]);
+		expect(fake.calls().order).toEqual([
+			"switchModel:acme/fast",
+			"compact",
+			"switchModel:acme/big",
+		]);
+		expect(fake.calls().prompt).toEqual([]);
+		expect(result.content).toContain("already pending");
+
+		await fake.emit(sessionEvent("session.compaction.ended", "s-1"));
+		expect(fake.calls().switchModel).toHaveLength(2);
+		expect(fake.calls().prompt).toEqual([]);
+	});
+
+	test("a switch failure skips compaction and returns a clear failure", async () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const fake = await start({
+				tool: true,
+				models: MODELS,
+				options: COMPACT_OPTIONS,
+				sessionModel: BIG,
+				switchModelFails: () => new Error("switch boom"),
+			});
+			const tool = fake.toolDefinition() as ToolDefinition;
+			const result = await tool.execute({}, { sessionID: "s-1" });
+
+			expect(fake.calls().switchModel).toHaveLength(1);
+			expect(fake.calls().compact).toEqual([]);
+			expect(fake.calls().prompt).toEqual([]);
+			expect(result.content).toContain("Could not switch to the compact model");
+			expect(result.content).toContain("not started");
+		} finally {
+			error.mockRestore();
+		}
+	});
+
+	test("a restore failure is logged and does not queue the continuation", async () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const fake = await start({
+				tool: true,
+				models: MODELS,
+				options: COMPACT_OPTIONS,
+				sessionModel: BIG,
+				switchModelFails: (input) =>
+					input.model.id === BIG.id ? new Error("restore boom") : undefined,
+			});
+			const tool = fake.toolDefinition() as ToolDefinition;
+			await tool.execute({}, { sessionID: "s-1" });
+			await fake.emit(sessionEvent("session.compaction.ended", "s-1"));
+
+			expect(fake.calls().switchModel).toEqual([
+				{ sessionID: "s-1", model: FAST },
+				{ sessionID: "s-1", model: BIG },
+			]);
+			expect(fake.calls().prompt).toEqual([]);
+			expect(
+				error.mock.calls
+					.map((call) => String(call[0]))
+					.some((message) => message.includes("compact model restore failed")),
+			).toBe(true);
+
+			await fake.emit(sessionEvent("session.compaction.ended", "s-1"));
+			expect(fake.calls().switchModel).toHaveLength(2);
+		} finally {
+			error.mockRestore();
+		}
+	});
+
+	test("the same original and compact model keeps the immediate continuation", async () => {
+		const fake = await start({
+			tool: true,
+			models: MODELS,
+			options: { compactModel: BIG },
+			sessionModel: BIG,
+		});
+		const tool = fake.toolDefinition() as ToolDefinition;
+		await tool.execute({}, { sessionID: "s-1" });
+
+		expect(fake.calls().switchModel).toEqual([]);
+		expect(fake.calls().order).toEqual(["compact", "prompt"]);
+		expect(fake.calls().prompt).toEqual([
+			{ sessionID: "s-1", text: "continue", delivery: "steer" },
+		]);
+
+		await fake.emit(sessionEvent("session.compaction.ended", "s-1"));
+		expect(fake.calls().switchModel).toEqual([]);
+		expect(fake.calls().prompt).toHaveLength(1);
+	});
+
+	test("a host without switchModel falls back to the default flow and warns once", async () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const fake = await start({
+				tool: true,
+				models: MODELS,
+				options: COMPACT_OPTIONS,
+				sessionModel: BIG,
+				noSwitchModel: true,
+			});
+			const tool = fake.toolDefinition() as ToolDefinition;
+			await tool.execute({}, { sessionID: "s-1" });
+			await tool.execute({}, { sessionID: "s-1" });
+
+			expect(fake.calls().switchModel).toEqual([]);
+			expect(fake.calls().order).toEqual([
+				"compact",
+				"prompt",
+				"compact",
+				"prompt",
+			]);
+			expect(error).toHaveBeenCalledTimes(1);
+			expect(String(error.mock.calls[0]?.[0])).toContain(
+				"compact model override skipped",
+			);
+		} finally {
+			error.mockRestore();
+		}
+	});
+
+	test("a host without session.get falls back to the default flow", async () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const fake = await start({
+				tool: true,
+				models: MODELS,
+				options: COMPACT_OPTIONS,
+				sessionModel: BIG,
+				noGet: true,
+			});
+			const tool = fake.toolDefinition() as ToolDefinition;
+			await tool.execute({}, { sessionID: "s-1" });
+
+			expect(fake.calls().switchModel).toEqual([]);
+			expect(fake.calls().order).toEqual(["compact", "prompt"]);
+			expect(String(error.mock.calls[0]?.[0])).toContain(
+				"compact model override skipped",
+			);
+		} finally {
+			error.mockRestore();
+		}
+	});
+
+	test("a stored compactModel is read live at execution time", async () => {
+		const fake = await start({
+			tool: true,
+			models: MODELS,
+			sessionModel: BIG,
+		});
+		expect(writeSetting("compactModel", FAST)).toEqual({ ok: true });
+		const tool = fake.toolDefinition() as ToolDefinition;
+		await tool.execute({}, { sessionID: "s-1" });
+
+		expect(fake.calls().switchModel).toEqual([
+			{ sessionID: "s-1", model: FAST },
+		]);
+		expect(fake.calls().prompt).toEqual([]);
+
+		await fake.emit(sessionEvent("session.compaction.ended", "s-1"));
+		expect(fake.calls().switchModel).toEqual([
+			{ sessionID: "s-1", model: FAST },
+			{ sessionID: "s-1", model: BIG },
+		]);
+		expect(fake.calls().prompt).toEqual([
+			{ sessionID: "s-1", text: "continue", delivery: "steer" },
+		]);
+	});
+
+	test("a user model switch before ended is not clobbered", async () => {
+		const fake = await start({
+			tool: true,
+			models: MODELS,
+			options: COMPACT_OPTIONS,
+			sessionModel: BIG,
+		});
+		const tool = fake.toolDefinition() as ToolDefinition;
+		await tool.execute({}, { sessionID: "s-1" });
+		fake.setSessionModel({ providerID: "acme", id: "manual" });
+		await fake.emit(sessionEvent("session.compaction.ended", "s-1"));
+
+		expect(fake.calls().switchModel).toEqual([
+			{ sessionID: "s-1", model: FAST },
+		]);
+		expect(fake.calls().prompt).toEqual([
+			{ sessionID: "s-1", text: "continue", delivery: "steer" },
+		]);
+		expect(fake.calls().order).toEqual([
+			"switchModel:acme/fast",
+			"compact",
+			"prompt",
+		]);
+	});
+
+	test("a prompt failure after restore leaves the original model selected and keeps the event loop alive", async () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const fake = await start({
+				tool: true,
+				models: MODELS,
+				options: { ...COMPACT_OPTIONS, warnPercent: 0.5 },
+				sessionModel: BIG,
+				promptFails: new Error("prompt boom"),
+			});
+			const tool = fake.toolDefinition() as ToolDefinition;
+			await tool.execute({}, { sessionID: "s-1" });
+			await fake.emit(sessionEvent("session.compaction.ended", "s-1"));
+
+			expect(fake.calls().switchModel).toEqual([
+				{ sessionID: "s-1", model: FAST },
+				{ sessionID: "s-1", model: BIG },
+			]);
+			expect(fake.sessionModel()).toEqual(BIG);
+			expect(fake.calls().prompt).toHaveLength(1);
+			expect(
+				error.mock.calls
+					.map((call) => String(call[0]))
+					.some((message) => message.includes("continuation prompt failed")),
+			).toBe(true);
+
+			await fake.emit(stepEnded("s-1", { input: 90_000 }));
+			expect(await fake.request({ sessionID: "s-1" })).toHaveLength(1);
+		} finally {
+			error.mockRestore();
+		}
+	});
+
+	test("compaction.failed restore failure is logged and never continues", async () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const fake = await start({
+				tool: true,
+				models: MODELS,
+				options: COMPACT_OPTIONS,
+				sessionModel: BIG,
+				switchModelFails: (input) =>
+					input.model.id === BIG.id
+						? new Error("failed restore boom")
+						: undefined,
+			});
+			const tool = fake.toolDefinition() as ToolDefinition;
+			await tool.execute({}, { sessionID: "s-1" });
+			await fake.emit(sessionEvent("session.compaction.failed", "s-1"));
+
+			expect(fake.calls().switchModel).toEqual([
+				{ sessionID: "s-1", model: FAST },
+				{ sessionID: "s-1", model: BIG },
+			]);
+			expect(fake.calls().prompt).toEqual([]);
+			expect(fake.sessionModel()).toEqual(FAST);
+			expect(
+				error.mock.calls
+					.map((call) => String(call[0]))
+					.some((message) => message.includes("compact model restore failed")),
+			).toBe(true);
+		} finally {
+			error.mockRestore();
+		}
+	});
+
+	test("session deletion clears a pending override without restoring", async () => {
+		const fake = await start({
+			tool: true,
+			models: MODELS,
+			options: COMPACT_OPTIONS,
+			sessionModel: BIG,
+		});
+		const tool = fake.toolDefinition() as ToolDefinition;
+		await tool.execute({}, { sessionID: "s-1" });
+		await fake.emit(sessionEvent("session.deleted", "s-1"));
+		await fake.emit(sessionEvent("session.compaction.ended", "s-1"));
+
+		expect(fake.calls().switchModel).toEqual([
+			{ sessionID: "s-1", model: FAST },
+		]);
+		expect(fake.calls().prompt).toEqual([]);
+	});
+
+	test("cleanup restores a pending override best-effort", async () => {
+		const fake = await start({
+			tool: true,
+			models: MODELS,
+			options: COMPACT_OPTIONS,
+			sessionModel: BIG,
+		});
+		const tool = fake.toolDefinition() as ToolDefinition;
+		await tool.execute({}, { sessionID: "s-1" });
+		await fake.dispose();
+
+		expect(fake.calls().switchModel).toEqual([
+			{ sessionID: "s-1", model: FAST },
+			{ sessionID: "s-1", model: BIG },
+		]);
+		expect(fake.calls().prompt).toEqual([]);
+	});
+
+	test("a cleanup restore failure is logged and does not reject", async () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const fake = await start({
+				tool: true,
+				models: MODELS,
+				options: COMPACT_OPTIONS,
+				sessionModel: BIG,
+				switchModelFails: (input) =>
+					input.model.id === BIG.id ? new Error("cleanup boom") : undefined,
+			});
+			const tool = fake.toolDefinition() as ToolDefinition;
+			await tool.execute({}, { sessionID: "s-1" });
+			await expect(fake.dispose()).resolves.toBeUndefined();
+
+			expect(
+				error.mock.calls
+					.map((call) => String(call[0]))
+					.some((message) =>
+						message.includes("compact model restore on cleanup failed"),
+					),
+			).toBe(true);
+		} finally {
+			error.mockRestore();
+		}
 	});
 });

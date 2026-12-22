@@ -8,6 +8,10 @@ Accepted. Supersedes the "No compaction tool" decision in
 ADR-004 removed it. This ADR restores the capability on the in-process V2 plugin
 context API, not the client SDK that ADR-002 used.
 
+Updated by [ADR-006](ADR-006-compact-continue-prompt.md) (2026-12-17):
+`compact_context` takes no input and posts a single `continue` steer prompt
+instead of a model-supplied continuation message.
+
 ## Date
 
 2026-11-20
