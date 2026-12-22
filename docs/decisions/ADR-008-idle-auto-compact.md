@@ -5,7 +5,8 @@
 Accepted. Extends [ADR-005](ADR-005-self-compact-tool.md) and reuses the
 compact-model override from [ADR-007](ADR-007-compact-model-override.md).
 Amended 2026-12-18 to replace sweeps/watermarks with memory-only timers after
-the mass historical compaction incident.
+the mass historical compaction incident. The timer's start and default are
+amended by [ADR-010](ADR-010-idle-timer-follows-warming.md).
 
 ## Date
 

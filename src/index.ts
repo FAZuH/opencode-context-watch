@@ -316,7 +316,7 @@ export default {
 
 		const registration = await ctx.session
 			.hook("context", async (event) => {
-				idle.onActivity(event.sessionID);
+				idle.onRequest(event.sessionID);
 				if (compacting.has(event.sessionID)) return;
 				const settings = readSettings(ctx.options);
 				const modelWindow = windows.get(

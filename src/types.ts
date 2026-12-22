@@ -26,6 +26,7 @@ export interface ModelInfo {
 	id: string;
 	providerID: string;
 	limit?: { context?: number };
+	settings?: { cache?: { ttl?: string } };
 }
 
 export interface ModelRef {

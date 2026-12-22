@@ -193,11 +193,14 @@ export function validateSetting(
 			return { ok: true, key: "compactModel", value: parsed.value };
 		}
 		case "idleCompactMinutes": {
+			if (value === "auto") {
+				return { ok: true, key: "idleCompactMinutes", value };
+			}
 			if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
 				return {
 					ok: false,
 					error:
-						"idleCompactMinutes must be a number greater than or equal to 0",
+						'idleCompactMinutes must be "auto" or a number greater than or equal to 0',
 				};
 			}
 			return {

@@ -176,16 +176,19 @@ describe("resolveOptions", () => {
 		expect(DEFAULTS.message).not.toContain("/api/session/");
 	});
 
-	test("idleCompactMinutes defaults to 5, accepts 0, and rejects negatives or non-numbers", () => {
-		expect(DEFAULTS.idleCompactMinutes).toBe(5);
+	test("idleCompactMinutes defaults to auto, accepts 0, and rejects negatives or non-numbers", () => {
+		expect(DEFAULTS.idleCompactMinutes).toBe("auto");
 		expect(DEFAULTS.idleCompactByModel).toEqual({});
-		expect(resolveOptions(undefined).options.idleCompactMinutes).toBe(5);
+		expect(resolveOptions(undefined).options.idleCompactMinutes).toBe("auto");
 		expect(
 			resolveOptions({ idleCompactMinutes: 0 }).options.idleCompactMinutes,
 		).toBe(0);
 		expect(
 			resolveOptions({ idleCompactMinutes: 2.5 }).options.idleCompactMinutes,
 		).toBe(2.5);
+		expect(
+			resolveOptions({ idleCompactMinutes: "auto" }).options.idleCompactMinutes,
+		).toBe("auto");
 		for (const idleCompactMinutes of [
 			-1,
 			null,
@@ -195,7 +198,7 @@ describe("resolveOptions", () => {
 			Number.NaN,
 		]) {
 			const resolved = resolveOptions({ idleCompactMinutes, warnTokens: 42 });
-			expect(resolved.options.idleCompactMinutes).toBe(5);
+			expect(resolved.options.idleCompactMinutes).toBe("auto");
 			expect(resolved.options.warnTokens).toBe(42);
 			expect(resolved.problems.map((p) => p.key)).toEqual([
 				"idleCompactMinutes",
