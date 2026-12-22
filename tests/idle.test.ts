@@ -1297,6 +1297,131 @@ describe("idle status for countdown views", () => {
 	});
 });
 
+describe("idle compaction minimum token setting", () => {
+	test("a lowered minTokens arms and compacts a session below the default 200k floor", async () => {
+		const fake = await start({
+			options: { idleCompactMinTokens: 1_000 },
+			sessions: [withRecord("low")],
+		});
+		await schedule(fake, "low", { input: 1_000 });
+		await fake.advance(5 * MINUTE);
+		expect(compactedIds(fake)).toEqual(["low"]);
+	});
+
+	test("a below-200k session does not arm under the default floor", async () => {
+		const fake = await start({
+			rpc: true,
+			sessions: [withRecord("low")],
+		});
+		await schedule(fake, "low", { input: 199_999 });
+		expect(await fake.idleStatus("low")).toEqual({
+			ok: true,
+			idle: { armed: false, minTokens: 200_000 },
+		});
+		await fake.advance(10 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+	});
+
+	test("lowering minTokens before turn end lets a below-200k session arm", async () => {
+		const fake = await start({
+			rpc: true,
+			options: { idleCompactMinutes: 10 },
+			sessions: [withRecord("s1")],
+		});
+		await fake.context("s1");
+		await fake.emit(stepEnded("s1", { input: 1_000 }));
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect(await fake.idleStatus("s1")).toEqual({
+			ok: true,
+			idle: { armed: false, minTokens: 200_000 },
+		});
+		await fake.writeSetting("idleCompactMinTokens", 1_000);
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect(await fake.idleStatus("s1")).toMatchObject({
+			ok: true,
+			idle: { armed: true, minTokens: 1_000 },
+		});
+		await fake.advance(10 * MINUTE);
+		expect(compactedIds(fake)).toEqual(["s1"]);
+	});
+
+	test("lowering minTokens does not arm an already-ended session until the next turn end", async () => {
+		const fake = await start({
+			rpc: true,
+			options: { idleCompactMinutes: 10 },
+			sessions: [withRecord("s1")],
+		});
+		await fake.context("s1");
+		await fake.emit(stepEnded("s1", { input: 1_000 }));
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		await fake.writeSetting("idleCompactMinTokens", 1_000);
+		expect(await fake.idleStatus("s1")).toEqual({
+			ok: true,
+			idle: { armed: false, minTokens: 1_000 },
+		});
+		await fake.advance(10 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+
+		await fake.context("s1");
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect(await fake.idleStatus("s1")).toMatchObject({
+			ok: true,
+			idle: { armed: true, minTokens: 1_000 },
+		});
+		await fake.advance(10 * MINUTE);
+		expect(compactedIds(fake)).toEqual(["s1"]);
+	});
+
+	test("idleStatus minTokens reflects the configured value armed and unarmed", async () => {
+		const fake = await start({
+			rpc: true,
+			options: { idleCompactMinTokens: 1_000 },
+			sessions: [withRecord("s1")],
+		});
+		expect(await fake.idleStatus("s1")).toEqual({
+			ok: true,
+			idle: { armed: false, minTokens: 1_000 },
+		});
+		await schedule(fake, "s1", { input: 1_000 });
+		expect(await fake.idleStatus("s1")).toMatchObject({
+			ok: true,
+			idle: { armed: true, minTokens: 1_000 },
+		});
+		await fake.writeSetting("idleCompactMinTokens", 500_000);
+		expect(await fake.idleStatus("s1")).toEqual({
+			ok: true,
+			idle: { armed: false, minTokens: 500_000 },
+		});
+	});
+
+	test("raising minTokens live cancels timers below the new floor and keeps qualifying deadlines", async () => {
+		const fake = await start({
+			rpc: true,
+			options: { idleCompactMinutes: 10, idleCompactMinTokens: 1_000 },
+			sessions: [withRecord("low"), withRecord("high")],
+		});
+		await schedule(fake, "low", { input: 1_000 });
+		await schedule(fake, "high", highTokens());
+		await fake.advance(2 * MINUTE);
+		await fake.writeSetting("idleCompactMinTokens", 5_000);
+		expect(await fake.idleStatus("low")).toEqual({
+			ok: true,
+			idle: { armed: false, minTokens: 5_000 },
+		});
+		expect(await fake.idleStatus("high")).toMatchObject({
+			ok: true,
+			idle: {
+				armed: true,
+				minTokens: 5_000,
+				minutes: 10,
+				deadline: BASE + 10 * MINUTE,
+			},
+		});
+		await fake.advance(8 * MINUTE);
+		expect(compactedIds(fake)).toEqual(["high"]);
+	});
+});
+
 describe("live settings changes re-evaluate armed timers", () => {
 	const OFF = { armed: false, minTokens: IDLE_COMPACT_MIN_TOKENS };
 

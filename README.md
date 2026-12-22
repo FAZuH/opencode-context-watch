@@ -45,7 +45,7 @@ There is no command to run. When a session's context passes a warning threshold,
 
 The agent reads the note, saves anything it needs, and calls `compact_context`. OpenCode compacts the session, and the plugin posts `continue` so the agent picks the task back up.
 
-If a session ends a turn with at least 200,000 tokens of context and then sits idle, the plugin compacts it automatically while its prompt cache is still warm. It does not post `continue` for these. See [Configuration](docs/configuration.md) for the wait times.
+If a session ends a turn with at least `idleCompactMinTokens` tokens of context (default 200,000) and then sits idle, the plugin compacts it automatically while its prompt cache is still warm. It does not post `continue` for these. See [Configuration](docs/configuration.md) for the minimum token threshold, wait times, and live-change behavior.
 
 In the TUI, open the **Context Watch** sidebar section to see how full the context is and when a compaction is due. `/context-watch` shows or hides it.
 

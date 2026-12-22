@@ -242,9 +242,11 @@ compacting mark and any pending override.
 session waits before the plugin compacts it. A map entry overrides the default
 for that model; `0` disables that model; an absent entry falls back to the
 default. Keys are trimmed and split on the first `/`; both sides must be
-non-empty and values are finite `>= 0`. `idleCompactSubagents` (default
-`false`) controls whether subagent sessions (`parentID` non-empty) are
-eligible; it is separate from the normal threshold gate `compactSubagents`.
+non-empty and values are finite `>= 0`. `idleCompactMinTokens` (default
+`200000`) is the context-size floor required to arm or compact, a finite number
+`>= 0`; `0` removes the floor. `idleCompactSubagents` (default `false`)
+controls whether subagent sessions (`parentID` non-empty) are eligible; it is
+separate from the normal threshold gate `compactSubagents`.
 
 Timers are memory-only. No startup/reload sweep, no `session.list` call, no
 persisted watermarks or `ctx.storage` use, and no historical session is
@@ -257,19 +259,20 @@ excluded; missing or malformed buckets read as zero) and ignores
 
 A turn end — `session.execution.succeeded`, `.failed`, or `.interrupted` —
 cancels any existing timer, re-checks the context threshold
-`IDLE_COMPACT_MIN_TOKENS = 200_000`, resolves the effective timeout, and, when
+`settings.idleCompactMinTokens`, resolves the effective timeout, and, when
 it is above zero, arms one `unref()`'d timer for that timeout. With a non-empty
 `idleCompactByModel`, the session model must resolve from `session.get`; a
 missing/failing lookup or no resolvable model skips scheduling instead of
 assuming the global timeout. An empty map uses `idleCompactMinutes` independent
-of model. Sessions below 200,000 tokens, disabled models, and sessions already
+of model. Sessions below `idleCompactMinTokens`, disabled models, and sessions already
 compacting do not get a timer. Activity cancels a pending timer: `session.status` with
 busy/retry, `session.execution.started`, `session.inbox.enqueued`, and a
 `context` hook call. Activity, deletion, compaction clear events, and a new
 schedule bump a per-session epoch so an in-flight attempt aborts.
 
-When the timer fires it verifies the context is still at or above 200,000
-tokens, re-reads the session with `session.get` for a fresh lookup and
+When the timer fires it re-reads live settings, verifies the context is still
+at or above `settings.idleCompactMinTokens`, re-reads the session with
+`session.get` for a fresh lookup and
 effective timeout (it must exist), checks busy/archived, and skips subagent
 sessions (`parentID` non-empty, direct or `{ data }` envelope) unless
 `idleCompactSubagents` is `true` at fire time. With a non-empty
@@ -283,6 +286,14 @@ compaction override. Before admission it clears the session's tracked context,
 then calls `session.compact({ sessionID })` only and never `session.prompt`,
 so idle auto-compaction never posts a `continue` message. A failed compaction
 does not retry until a later turn records a qualifying step.
+
+On a live settings change, `onSettingsChanged` re-evaluates armed timers
+against the new settings: timers whose tracked context is below the new
+`idleCompactMinTokens` are cancelled at once; timers still at or above it keep
+their deadline unless the timeout changed and re-armed them. Lowering the floor
+never arms already-ended or historical sessions; only the next turn end arms.
+`idleStatus.minTokens` reports the effective `idleCompactMinTokens` whether a
+timer is armed or not, read from live settings on every status call.
 
 `session.compaction.started`, `.ended`, `.failed`, and `session.deleted`
 clear the timer, tracked context, and epoch. When `compactModel` is set and
@@ -312,13 +323,15 @@ the warning path must work on a host with no RPC.
 `getSettings()` returns the flat effective settings object (`sidebar`,
 `warnPercent`, `warnTokens`, `windowTokens`, `rearmPercent`, `rearmTokens`,
 `verbose`, `message`, `compactModel`, `idleCompactMinutes`,
-`idleCompactByModel`, `idleCompactSubagents`, `compactSubagents`).
+`idleCompactMinTokens`, `idleCompactByModel`, `idleCompactSubagents`,
+`compactSubagents`).
 `setSetting({ key, value })` validates
 one key, writes it atomically to the settings file, returns `{ ok, error? }`,
 and on success emits `settingsChanged` with `{ settings }` before returning.
 The settings schema and `settingsChanged` payload include `compactModel`,
-`idleCompactMinutes`, `idleCompactByModel`, `idleCompactSubagents`, and
-`compactSubagents`; invalid keys and values return an error without writing. `compactModel` is
+`idleCompactMinutes`, `idleCompactMinTokens`, `idleCompactByModel`,
+`idleCompactSubagents`, and `compactSubagents`; invalid keys and values return
+an error without writing. `compactModel` is
 carried as an object or `null`, and the UI lists enabled models from the host's
 own `Models.List()` / `GET /api/model`; the plugin adds no model-list RPC.
 The existing `status` method and `changed` event schemas are unchanged.
@@ -360,7 +373,8 @@ booleans for booleans (including `idleCompactSubagents` and
 `compactSubagents`), a non-empty string for `message`, a `compactModel` ref
 object (`providerID`/`id` non-empty strings, optional non-empty `variant`, no
 extra keys; stored fields are trimmed) or `null`, `idleCompactMinutes` as a
-finite number `>= 0`, and `idleCompactByModel` as an object mapping
+finite number `>= 0`, `idleCompactMinTokens` as a finite number `>= 0`, and
+`idleCompactByModel` as an object mapping
 `"providerID/id"` to finite numbers `>= 0` (non-objects and arrays rejected;
 keys canonicalized by trimming and splitting on the first `/`), and returns a
 stable error without writing for an invalid key or value.
@@ -377,6 +391,7 @@ stable error without writing for an invalid key or value.
 | `sidebar` | `true` | Show the TUI sidebar section. |
 | `compactModel` | `null` | Model ref `{ providerID, id, variant? }` for manual `compact_context` and idle auto-compaction; `null` disables model switching. |
 | `idleCompactMinutes` | `"auto"` | Minutes from the last request before idle auto-compaction; `"auto"` is 90% of the model `cache.ttl`, else 4 minutes; `0` disables. |
+| `idleCompactMinTokens` | `200000` | Minimum context tokens required at turn end and at fire; `0` removes the floor. |
 | `idleCompactByModel` | `{}` | Map `"providerID/id"` to minutes overriding the default; `0` disables that model. Keys are trimmed and split on the first `/`. |
 | `idleCompactSubagents` | `false` | Allow idle auto-compaction of subagent sessions (`parentID` non-empty). |
 | `compactSubagents` | `false` | Allow threshold warnings and `compact_context` for subagent sessions; separate from idle auto-compaction. Host auto-compaction is outside plugin control. |
@@ -395,7 +410,7 @@ these lines are only visible in a service log or terminal run.
 - Idle auto-compaction logs and drops a failed switch or compaction admission,
   restores the compact-model override immediately when needed, and does not
   retry until a later turn records a qualifying step.
-- Idle scheduling skips sessions below 200,000 context tokens; at fire it skips
+- Idle scheduling skips sessions below `idleCompactMinTokens` context tokens; at fire it skips
   missing, busy/archived, below-threshold, compacting, pending, and (by default)
   subagent sessions without retrying on later timers.
 - A missing or failing `session.get` during subagent detection falls back to
@@ -433,7 +448,7 @@ bun build src/index.ts --outdir dist
 list, event stream, context hook) and asserts the public behavior: what gets
 appended to `event.messages`, what gets logged, and what cleanup does.
 `tests/idle.test.ts` uses Bun fake timers and a fake session context to pin
-idle timers, execution-end scheduling at the 200k threshold, reasoning
+idle timers, execution-end scheduling at the `idleCompactMinTokens` threshold, reasoning
 exclusion, compaction-step ignoring, memory-only cleanup/no sweep/no storage,
 activity cancellation, per-model and zero timeouts, subagent gate and live
 toggle, failed-compaction no-retry, and the no-continue compact-model path.

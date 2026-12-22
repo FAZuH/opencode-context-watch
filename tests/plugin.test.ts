@@ -945,6 +945,15 @@ describe("settings RPC and live settings", () => {
 		]);
 	});
 
+	test("getSettings and setSetting expose idleCompactMinTokens", async () => {
+		const fake = await start({ models: MODELS, rpc: true });
+		expect((await fake.getSettings()).idleCompactMinTokens).toBe(200_000);
+		expect(
+			await fake.setSetting({ key: "idleCompactMinTokens", value: 1_000 }),
+		).toEqual({ ok: true });
+		expect((await fake.getSettings()).idleCompactMinTokens).toBe(1_000);
+	});
+
 	test("setSetting preserves other stored settings", async () => {
 		writeSetting("sidebar", false);
 		const fake = await start({ models: MODELS, rpc: true });

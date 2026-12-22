@@ -23,6 +23,7 @@ export interface ContextWatchOptions {
 	message?: string;
 	compactModel?: CompactModel;
 	idleCompactMinutes?: IdleCompactMinutes;
+	idleCompactMinTokens?: number;
 	idleCompactByModel?: IdleCompactByModel;
 	idleCompactSubagents?: boolean;
 	compactSubagents?: boolean;
@@ -45,6 +46,7 @@ export const DEFAULTS: Required<ContextWatchOptions> = {
 2. Call the compact_context tool to compact and continue.`,
 	compactModel: null,
 	idleCompactMinutes: "auto",
+	idleCompactMinTokens: 200_000,
 	idleCompactByModel: {},
 	idleCompactSubagents: false,
 	compactSubagents: false,
@@ -201,6 +203,19 @@ export function resolveOptions(raw: unknown): {
 					(n) => n >= 0,
 				);
 
+	let idleCompactMinTokens = DEFAULTS.idleCompactMinTokens;
+	if (conf.idleCompactMinTokens !== undefined) {
+		const value = conf.idleCompactMinTokens;
+		if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+			idleCompactMinTokens = value;
+		} else {
+			problems.push({
+				key: "idleCompactMinTokens",
+				message: `must be a number greater than or equal to 0 (got ${JSON.stringify(value)})`,
+			});
+		}
+	}
+
 	const windowValue = conf.windowTokens;
 	let windowTokens: number | null = DEFAULTS.windowTokens;
 	if (windowValue !== undefined && windowValue !== null) {
@@ -306,6 +321,7 @@ export function resolveOptions(raw: unknown): {
 			message,
 			compactModel,
 			idleCompactMinutes,
+			idleCompactMinTokens,
 			idleCompactByModel,
 			idleCompactSubagents,
 			compactSubagents,

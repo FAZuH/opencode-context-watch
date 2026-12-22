@@ -149,6 +149,10 @@ export function readSettings(optionsRaw: unknown): ContextWatchSettings {
 		message: pick("message", base.message),
 		compactModel: pick("compactModel", base.compactModel),
 		idleCompactMinutes: pick("idleCompactMinutes", base.idleCompactMinutes),
+		idleCompactMinTokens: pick(
+			"idleCompactMinTokens",
+			base.idleCompactMinTokens,
+		),
 		idleCompactByModel: pick("idleCompactByModel", base.idleCompactByModel),
 		idleCompactSubagents: pick(
 			"idleCompactSubagents",
@@ -209,6 +213,16 @@ export function validateSetting(
 				value: resolveOptions({ idleCompactMinutes: value }).options
 					.idleCompactMinutes,
 			};
+		}
+		case "idleCompactMinTokens": {
+			if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+				return {
+					ok: false,
+					error:
+						"idleCompactMinTokens must be a number greater than or equal to 0",
+				};
+			}
+			return { ok: true, key: "idleCompactMinTokens", value };
 		}
 		case "idleCompactSubagents": {
 			if (typeof value !== "boolean") {

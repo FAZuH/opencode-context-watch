@@ -16,7 +16,7 @@ import {
 	restoreModel,
 	sameModelRef,
 } from "./compact";
-import type { IdleCompactMinutes } from "./config";
+import { DEFAULTS, type IdleCompactMinutes } from "./config";
 import type { ContextWatchSettings } from "./settings";
 import { sessionParentID } from "./subagent";
 import type {
@@ -29,7 +29,7 @@ import type {
 
 const PREFIX = "[context-watch]";
 
-export const IDLE_COMPACT_MIN_TOKENS = 200_000;
+export const IDLE_COMPACT_MIN_TOKENS = DEFAULTS.idleCompactMinTokens;
 
 /** setTimeout holds 32 bits; a longer delay would fire after 1 ms. */
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
@@ -82,11 +82,12 @@ interface IdleMember {
 }
 
 function statusOf(member: IdleMember, sessionID: string): IdleStatus {
+	const minTokens = member.getSettings().idleCompactMinTokens;
 	const entry = member.timers.get(sessionID);
-	if (!entry) return { armed: false, minTokens: IDLE_COMPACT_MIN_TOKENS };
+	if (!entry) return { armed: false, minTokens };
 	return {
 		armed: true,
-		minTokens: IDLE_COMPACT_MIN_TOKENS,
+		minTokens,
 		minutes: entry.minutes,
 		deadline: entry.deadline,
 		remainingMs: Math.max(0, entry.deadline - Date.now()),
@@ -514,7 +515,8 @@ async function attemptIdleCompact(
 	const aborted = (): boolean =>
 		member.stopped || epochOf(member, sessionID) !== epoch;
 	try {
-		if ((member.context.get(sessionID) ?? 0) < IDLE_COMPACT_MIN_TOKENS) {
+		const settings = member.getSettings();
+		if ((member.context.get(sessionID) ?? 0) < settings.idleCompactMinTokens) {
 			return;
 		}
 		if (
@@ -524,7 +526,6 @@ async function attemptIdleCompact(
 		) {
 			return;
 		}
-		const settings = member.getSettings();
 		const fetched = await fetchSession(member, sessionID);
 		if (aborted() || !fetched) return;
 		const { session, parentID } = fetched;
@@ -544,7 +545,7 @@ async function attemptIdleCompact(
 			);
 			return;
 		}
-		if ((member.context.get(sessionID) ?? 0) < IDLE_COMPACT_MIN_TOKENS) {
+		if ((member.context.get(sessionID) ?? 0) < settings.idleCompactMinTokens) {
 			return;
 		}
 		if (aborted()) return;
@@ -612,8 +613,9 @@ async function onExecutionEnded(
 	const epoch = epochOf(member, sessionID);
 	const aborted = (): boolean =>
 		member.stopped || epochOf(member, sessionID) !== epoch;
+	const settings = member.getSettings();
 	if (
-		(member.context.get(sessionID) ?? 0) < IDLE_COMPACT_MIN_TOKENS ||
+		(member.context.get(sessionID) ?? 0) < settings.idleCompactMinTokens ||
 		member.compacting.has(sessionID)
 	) {
 		return;
@@ -622,13 +624,12 @@ async function onExecutionEnded(
 	// saw the request knows when it was sent. The others arm nothing.
 	const sent = member.sent.get(sessionID);
 	if (sent === undefined) return;
-	const settings = member.getSettings();
 	const fetched = await fetchSession(member, sessionID);
 	if (aborted()) return;
 	const timing = await idleTiming(member, settings, fetched?.session.model);
 	if (aborted() || !timing || !(timing.intervalMs > 0)) return;
 	if (
-		(member.context.get(sessionID) ?? 0) < IDLE_COMPACT_MIN_TOKENS ||
+		(member.context.get(sessionID) ?? 0) < settings.idleCompactMinTokens ||
 		member.compacting.has(sessionID)
 	) {
 		return;
@@ -648,6 +649,10 @@ async function onExecutionEnded(
 async function onSettingsChanged(member: IdleMember): Promise<void> {
 	const settings = member.getSettings();
 	for (const [sessionID, entry] of [...member.timers]) {
+		if ((member.context.get(sessionID) ?? 0) < settings.idleCompactMinTokens) {
+			cancelTimer(member, sessionID);
+			continue;
+		}
 		const fetched = await fetchSession(member, sessionID);
 		if (member.stopped) return;
 		if (member.timers.get(sessionID) !== entry) continue;

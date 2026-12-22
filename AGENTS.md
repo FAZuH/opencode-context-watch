@@ -15,6 +15,7 @@ bun build src/index.ts --outdir dist
 
 ## Rules
 
+- The idle token floor is the setting `idleCompactMinTokens` (default `200_000`); read it from effective settings instead of hardcoding it.
 - The warning is transient. Append it on every above-threshold `context` hook call. The rearm band gates the log only, never the injection.
 - Never sum `input` across steps. One step's `input` is the whole context at request time.
 - The usage cache trails by one request. Do not fix that with a per-hook `ctx.session.context` call. It re-serializes the transcript on every request.
