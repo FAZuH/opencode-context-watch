@@ -63,6 +63,12 @@ export interface IdleStatus {
 	remainingMs?: number;
 }
 
+/** Idle state plus the tracking times the Auto Compact panel shows. */
+export interface IdleSnapshot extends IdleStatus {
+	armedAt?: number;
+	lastRequestAt?: number;
+}
+
 interface IdleMember {
 	stopped: boolean;
 	ctx: PluginContext;
@@ -92,6 +98,26 @@ function statusOf(member: IdleMember, sessionID: string): IdleStatus {
 		deadline: entry.deadline,
 		remainingMs: Math.max(0, entry.deadline - Date.now()),
 	};
+}
+
+function snapshotOf(member: IdleMember, sessionID: string): IdleSnapshot {
+	const base = statusOf(member, sessionID);
+	const entry = member.timers.get(sessionID);
+	const lastRequestAt = member.sent.get(sessionID);
+	return {
+		...base,
+		...(entry ? { armedAt: entry.armedAt } : {}),
+		...(lastRequestAt !== undefined ? { lastRequestAt } : {}),
+	};
+}
+
+function trackedSessions(member: IdleMember): string[] {
+	const ids = new Set<string>([
+		...member.timers.keys(),
+		...member.sent.keys(),
+		...member.context.keys(),
+	]);
+	return [...ids];
 }
 
 const notify = (member: IdleMember, sessionID: string): void => {
@@ -713,6 +739,8 @@ export interface IdleAutoCompactOptions {
 
 export interface IdleAutoCompact {
 	status(sessionID: string): IdleStatus;
+	snapshot(sessionID: string): IdleSnapshot;
+	trackedSessions(): string[];
 	onSettingsChanged(): Promise<void>;
 	onStepEnded(sessionID: string, tokens: StepTokens | undefined): void;
 	/** A model request is about to be sent. */
@@ -746,6 +774,8 @@ export async function startIdleAutoCompact(
 	};
 	return {
 		status: (sessionID) => statusOf(member, sessionID),
+		snapshot: (sessionID) => snapshotOf(member, sessionID),
+		trackedSessions: () => trackedSessions(member),
 		onSettingsChanged: () => onSettingsChanged(member),
 		onStepEnded: (sessionID, tokens) => onStepEnded(member, sessionID, tokens),
 		onRequest: (sessionID) => onRequest(member, sessionID),

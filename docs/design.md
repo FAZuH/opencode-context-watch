@@ -22,10 +22,11 @@ and session-model rows come from the 2.3.0 promise API.
 | `event.messages` | mutable array; appending `{ role: "user", content: [{ type: "text", text }] }` is accepted | carrying the warning to the model |
 | `ctx.event.subscribe({ signal })` | async iterable of `{ type, data }`; `session.step.ended` data has `sessionID` and `tokens` | the usage cache and idle context/turn signal |
 | `session.execution.succeeded/failed/interrupted` | event stream entries carrying `data.sessionID` | arm the idle timer when a turn ends above the token threshold |
-| `session.status`, `session.execution.started`, `session.inbox.enqueued` | event stream entries carrying `data.sessionID`; `session.status` carries `status.type` `busy` or `retry` | cancel a pending idle timer |
-| `session.compaction.started/ended/failed` | event stream entries carrying `data.sessionID` | suppress warnings, reset the pre-compaction sample, clear idle timer/context |
-| `session.deleted` | event stream entry carrying `data.sessionID` | prune per-session state, timers, idle context, and the subagent lookup cache |
-| `ctx.rpc.register(contract, handlers)` | resolves `{ events: { emit(type, data) } }`; optional on hosts without RPC | the sidebar's `status`, `getSettings`, and `setSetting` methods; `changed` and `settingsChanged` events |
+| `session.status`, `session.execution.started`, `session.inbox.enqueued` | event stream entries carrying `data.sessionID`; `session.status` carries `status.type` `busy`, `retry`, or `idle` | cancel a pending idle timer; track session state (`session.status`) and execution start time (`session.execution.started`) |
+| `session.created`, `session.renamed` | event stream entries carrying session metadata (`sessionID`, `title`, `parentID`, `agent`, `model`, `location.directory`) and renamed `title` | track session metadata for snapshots |
+| `session.compaction.started/ended/failed` | event stream entries carrying `data.sessionID`; started may carry a string `reason` | suppress warnings, reset the pre-compaction sample, clear idle timer/context, track compaction metadata |
+| `session.deleted` | event stream entry carrying `data.sessionID` | prune per-session state, timers, idle context, metadata, execution/compaction state, and the subagent lookup cache |
+| `ctx.rpc.register(contract, handlers)` | resolves `{ events: { emit(type, data) } }`; optional on hosts without RPC | the sidebar's `status`, `idleStatus`, `snapshot`, `getSettings`, and `setSetting` methods; `changed`, `idleChanged`, `activityChanged`, and `settingsChanged` events |
 | `await ctx.tool.transform(cb)` | resolves `{ dispose() }`; `cb(editor)` is synchronous and `editor.add(definition)` registers a tool | the `compact_context` tool |
 | tool `execute(input, context)` | `context.sessionID` is the calling session; returns `{ content: string }` | session resolution and the result |
 | `await ctx.session.compact({ sessionID })` | admits a compaction and wakes the runner; rejects with `CompactionConflictError` | start the compaction |
@@ -64,7 +65,7 @@ setup ──► resolveOptions(ctx.options)          → log option problems onc
       ──► ctx.event.subscribe({ signal })       → usage, idle context/turn/activity/compaction events
       ──► ctx.session.hook("context", cb)       → readSettings → subagent gate → assess → append warning, cancel idle timer
       ──► ctx.tool.transform(cb)               → compact_context tool (live settings, pending overrides, subagent gate)
-      ──► ctx.rpc.register(contract, handlers)  → status / getSettings / setSetting + events
+      ──► ctx.rpc.register(contract, handlers)  → status / idleStatus / snapshot / getSettings / setSetting + events
       └─► returns cleanup: abort stream, dispose registrations, clear idle timers/context/cache, best-effort model restore
 ```
 
@@ -349,6 +350,46 @@ value leaves the default shown. `/context-watch` toggles the server setting
 through `setSetting` instead of writing only host storage, and also marks the
 legacy entry consumed (`shown: true`) so it cannot reapply.
 
+### Snapshot RPC and activity events
+
+`snapshot({})` returns `{ ok, generatedAt, sessions }` for every session this
+plugin instance tracks: the union of metadata, usage/step, idle timer/context,
+execution, status, compaction, and pending override state, sorted by
+`sessionID`. Each `SessionSnapshot` carries:
+
+- identity/state: `sessionID`, optional `title`, `directory`, `parentID`,
+  `agent`, `model` (`{ providerID, id, variant? }`), `isSubagent` (`parentID`
+  non-empty), `state` (`idle | busy | retry | compacting | unknown`), and
+  optional `outcome` (`succeeded | failed | interrupted` from the last
+  execution end; cleared on execution start).
+- `context`: `tokens`, `window`, `percent`, `warnPercent`, `warnTokens`,
+  `over`, and `lastStepAt` — the same computation as `status`, plus the
+  step-end timestamp. `windowTokens` and other settings are read live.
+- `compaction`: `active` (compacting set), `startedAt`/`reason` recorded on
+  `session.compaction.started`, `attemptPending` (in-flight override/attempt),
+  and `pendingModel` (`{ original, compact }` from the pending override map).
+- `idle`: the existing `IdleStatus` fields plus `armedAt` (timer armed time) and
+  `lastRequestAt` (last `context` hook request time when known). `minTokens` is
+  always the live effective floor; unarmed entries omit timer fields.
+- `subagents`: direct running children (`parentID === sessionID`, execution
+  started and not ended), each with `sessionID`, optional `title`/`agent`,
+  `startedAt`, `elapsedMs`, and its own `idle` snapshot.
+
+Session metadata comes from `session.created`/`session.renamed`, with a lazy
+`ctx.session.get` fallback cached per session (cleared on `session.deleted`);
+a failing or missing lookup leaves the session in the snapshot without
+metadata. A session's state is `compacting` when compacting, else `retry`/`busy`
+from the last `session.status` or a running execution, else `idle` when the
+last status was idle, else `unknown`. Per-session errors are logged and skipped
+without failing the whole snapshot. `idleStatus` keeps its existing output shape
+unchanged.
+
+`activityChanged` (`{ sessionID?, kind? }`) fires best-effort on
+`session.execution.started/succeeded/failed/interrupted`, `session.created`,
+`session.renamed`, `session.deleted`, and
+`session.compaction.started/ended/failed`, with `kind` set to the event type.
+`idleChanged`, `changed`, and `settingsChanged` keep their existing payloads.
+
 ## Configuration
 
 Settings layer in precedence order: stored settings file value, then
@@ -405,6 +446,10 @@ these lines are only visible in a service log or terminal run.
 ## Error handling
 
 - A failed `ctx.model.list()` logs once and disables the percent band.
+- A failing or missing `session.get` during snapshot metadata lookup is
+  tolerated; the session is still reported with whatever state is known. A
+  per-session snapshot error is logged and skipped without failing the whole
+  snapshot, and activity event emit failures are logged without throwing.
 - A `session.step.ended` with missing or malformed `data` is skipped; it must
   never throw out of the drain loop, which would kill the only usage source.
 - Idle auto-compaction logs and drops a failed switch or compaction admission,
@@ -459,6 +504,11 @@ Never hand-edit or delete it here. Change it centrally and run
 
 `tests/subagent.test.ts` covers parentID detection and lookup caching;
 `tests/plugin.test.ts` covers `compactSubagents` warning and tool gates, live
-toggling, fallback, and cache clearing on deletion. A two-turn live run should
+toggling, fallback, cache clearing on deletion, and the `snapshot` RPC
+(metadata, context, state, compaction, pending override, activity events).
+`tests/idle.test.ts` also covers snapshot idle timers, unarmed request times,
+running subagents with child idle state, and in-flight compaction attempt
+snapshots. `tests/rpc.test.ts` pins the snapshot and activityChanged schemas
+and the unchanged `idleStatus` output shape. A two-turn live run should
 echo a unique marker from a `message` template with `warnPercent` set low
 enough to always fire.

@@ -60,4 +60,74 @@ describe("RPC contract", () => {
 			type: "boolean",
 		});
 	});
+
+	test("snapshot method declares the empty input and session snapshot output", () => {
+		const method = Contract.methods.snapshot;
+		expect(method.input).toEqual({
+			type: "object",
+			properties: {},
+			additionalProperties: false,
+		});
+		expect(method.output.required).toEqual(["ok", "generatedAt", "sessions"]);
+		expect(method.output.properties.ok).toEqual({ type: "boolean" });
+		expect(method.output.properties.generatedAt).toEqual({ type: "number" });
+		const item = method.output.properties.sessions.items;
+		expect(item.properties.sessionID).toEqual({ type: "string" });
+		expect(item.properties.isSubagent).toEqual({ type: "boolean" });
+		expect(item.properties.state).toEqual({
+			type: "string",
+			enum: ["idle", "busy", "retry", "compacting", "unknown"],
+		});
+		expect(item.required).toContain("sessionID");
+		expect(item.required).toContain("isSubagent");
+		expect(item.required).toContain("state");
+		expect(item.required).toContain("context");
+		expect(item.required).toContain("compaction");
+		expect(item.required).toContain("idle");
+		expect(item.required).toContain("subagents");
+		expect(item.properties.context.required).toEqual([
+			"warnPercent",
+			"warnTokens",
+			"over",
+		]);
+		expect(item.properties.compaction.required).toEqual([
+			"active",
+			"attemptPending",
+		]);
+		expect(item.properties.idle.required).toEqual(["armed", "minTokens"]);
+		expect(item.properties.subagents.items.required).toEqual([
+			"sessionID",
+			"startedAt",
+			"elapsedMs",
+			"idle",
+		]);
+	});
+
+	test("activityChanged event carries optional sessionID and kind", () => {
+		const schema = Contract.events.activityChanged.schema;
+		expect(schema).toEqual({
+			type: "object",
+			properties: {
+				sessionID: { type: "string" },
+				kind: { type: "string" },
+			},
+			additionalProperties: false,
+		});
+	});
+
+	test("idleStatus output shape stays unchanged", () => {
+		const output = Contract.methods.idleStatus.output;
+		expect(output.properties.idle).toEqual({
+			type: "object",
+			properties: {
+				armed: { type: "boolean" },
+				minTokens: { type: "number" },
+				minutes: { type: "number" },
+				deadline: { type: "number" },
+				remainingMs: { type: "number" },
+			},
+			required: ["armed", "minTokens"],
+			additionalProperties: false,
+		});
+	});
 });

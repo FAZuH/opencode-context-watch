@@ -10,6 +10,7 @@ import {
 	settingsFile,
 	setSetting as writeSetting,
 } from "../src/settings";
+import type { SnapshotResult } from "../src/snapshot";
 import type {
 	ContextEvent,
 	ContextMessage,
@@ -50,9 +51,13 @@ const stepEnded = (sessionID: string, tokens: StepTokens): PluginEvent => ({
 	data: { sessionID, tokens },
 });
 
-const sessionEvent = (type: string, sessionID: string): PluginEvent => ({
+const sessionEvent = (
+	type: string,
+	sessionID: string,
+	extra: Record<string, unknown> = {},
+): PluginEvent => ({
 	type,
-	data: { sessionID },
+	data: { sessionID, ...extra },
 });
 
 /** A macrotask boundary: the plugin's event loop does no I/O per event, so
@@ -98,6 +103,7 @@ interface EmittedEvent {
 	type: string;
 	data: {
 		sessionID?: string;
+		kind?: string;
 		status?: { tokens?: number };
 		settings?: Record<string, unknown>;
 	};
@@ -115,6 +121,7 @@ function fakeContext(fix: Fix = {}) {
 	let hooks: ((event: ContextEvent) => void)[] = [];
 	let disposals = 0;
 	let statusHandler: ((input: unknown) => Promise<unknown>) | undefined;
+	let snapshotHandler: ((input: unknown) => Promise<unknown>) | undefined;
 	let getSettingsHandler: ((input: unknown) => Promise<unknown>) | undefined;
 	let setSettingHandler: ((input: unknown) => Promise<unknown>) | undefined;
 	const emits: EmittedEvent[] = [];
@@ -142,6 +149,7 @@ function fakeContext(fix: Fix = {}) {
 					rpc: {
 						register: async (_contract, handlers) => {
 							statusHandler = handlers.status;
+							snapshotHandler = handlers.snapshot;
 							getSettingsHandler = handlers.getSettings;
 							setSettingHandler = handlers.setSetting;
 							return {
@@ -269,6 +277,10 @@ function fakeContext(fix: Fix = {}) {
 		status: async (sessionID: string): Promise<StatusResult> => {
 			if (!statusHandler) throw new Error("no status handler registered");
 			return (await statusHandler({ sessionID })) as StatusResult;
+		},
+		snapshot: async (): Promise<SnapshotResult> => {
+			if (!snapshotHandler) throw new Error("no snapshot handler registered");
+			return (await snapshotHandler({})) as SnapshotResult;
 		},
 		getSettings: async (): Promise<ReturnType<typeof readSettings>> => {
 			if (!getSettingsHandler) throw new Error("no getSettings handler");
@@ -1500,6 +1512,212 @@ describe("compact model override", () => {
 						message.includes("compact model restore on cleanup failed"),
 					),
 			).toBe(true);
+		} finally {
+			error.mockRestore();
+		}
+	});
+});
+
+describe("snapshot RPC", () => {
+	const OPTIONS = { warnPercent: 0.8, warnTokens: 10_000_000 };
+
+	test("empty instance returns ok, generatedAt and no sessions", async () => {
+		const fake = await start({ options: OPTIONS, models: MODELS, rpc: true });
+		const snapshot = await fake.snapshot();
+		expect(snapshot.ok).toBe(true);
+		expect(typeof snapshot.generatedAt).toBe("number");
+		expect(snapshot.sessions).toEqual([]);
+	});
+
+	test("reports session metadata from created/renamed and lazily fetched model", async () => {
+		const fake = await start({
+			options: OPTIONS,
+			models: MODELS,
+			rpc: true,
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		await fake.emit({
+			type: "session.created",
+			data: {
+				sessionID: "s1",
+				title: "Build feature",
+				agent: "build",
+				model: { providerID: "acme", id: "big", variant: "low" },
+				location: { directory: "/tmp/project" },
+			},
+		});
+		await fake.emit({
+			type: "session.created",
+			data: { sessionID: "child", parentID: "s1", title: "Explore" },
+		});
+		await fake.emit(
+			sessionEvent("session.renamed", "s1", { title: "Ship it" }),
+		);
+		const snapshot = await fake.snapshot();
+		const s1 = snapshot.sessions.find((s) => s.sessionID === "s1");
+		const child = snapshot.sessions.find((s) => s.sessionID === "child");
+		expect(s1).toMatchObject({
+			sessionID: "s1",
+			title: "Ship it",
+			directory: "/tmp/project",
+			agent: "build",
+			model: { providerID: "acme", id: "big", variant: "low" },
+			isSubagent: false,
+			state: "unknown",
+		});
+		expect(child).toMatchObject({
+			sessionID: "child",
+			parentID: "s1",
+			title: "Explore",
+			isSubagent: true,
+		});
+
+		await fake.emit(stepEnded("lazy", { input: 1_000 }));
+		const withLazy = await fake.snapshot();
+		const lazy = withLazy.sessions.find((s) => s.sessionID === "lazy");
+		expect(lazy?.model).toEqual({ providerID: "acme", id: "big" });
+	});
+
+	test("reports context tokens, window, percent, warn bands and lastStepAt", async () => {
+		const fake = await start({ options: OPTIONS, models: MODELS, rpc: true });
+		await fake.request({ sessionID: "s1" });
+		await fake.emit(stepEnded("s1", { input: 90_000 }));
+		const snapshot = await fake.snapshot();
+		const s1 = snapshot.sessions[0];
+		expect(s1?.sessionID).toBe("s1");
+		expect(s1?.context).toEqual({
+			tokens: 90_000,
+			window: 100_000,
+			percent: 90,
+			warnPercent: 0.8,
+			warnTokens: 10_000_000,
+			over: true,
+			lastStepAt: expect.any(Number),
+		});
+	});
+
+	test("reports session state and execution outcome", async () => {
+		const fake = await start({ options: OPTIONS, models: MODELS, rpc: true });
+		await fake.emit(
+			sessionEvent("session.status", "s1", { status: { type: "busy" } }),
+		);
+		expect((await fake.snapshot()).sessions[0]?.state).toBe("busy");
+		await fake.emit(sessionEvent("session.status", "s1", { status: "retry" }));
+		expect((await fake.snapshot()).sessions[0]?.state).toBe("retry");
+		await fake.emit(sessionEvent("session.status", "s1", { status: "idle" }));
+		expect((await fake.snapshot()).sessions[0]?.state).toBe("idle");
+
+		await fake.emit(sessionEvent("session.execution.started", "s1"));
+		expect((await fake.snapshot()).sessions[0]).toMatchObject({
+			state: "busy",
+		});
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect((await fake.snapshot()).sessions[0]).toMatchObject({
+			state: "idle",
+			outcome: "succeeded",
+		});
+	});
+
+	test("reports compaction active, startedAt, reason, and pending model", async () => {
+		const fake = await start({
+			options: { ...OPTIONS, compactModel: { providerID: "acme", id: "tiny" } },
+			models: MODELS,
+			rpc: true,
+			tool: true,
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		await fake.emit(
+			sessionEvent("session.compaction.started", "s1", { reason: "auto" }),
+		);
+		const during = (await fake.snapshot()).sessions.find(
+			(s) => s.sessionID === "s1",
+		);
+		expect(during?.state).toBe("compacting");
+		expect(during?.compaction).toMatchObject({
+			active: true,
+			reason: "auto",
+			attemptPending: false,
+		});
+		expect(typeof during?.compaction.startedAt).toBe("number");
+		await fake.emit(sessionEvent("session.compaction.ended", "s1"));
+		const after = (await fake.snapshot()).sessions.find(
+			(s) => s.sessionID === "s1",
+		);
+		expect(after?.compaction).toEqual({ active: false, attemptPending: false });
+
+		const tool = fake.toolDefinition() as ToolDefinition;
+		await tool.execute({}, { sessionID: "pending" });
+		const pending = (await fake.snapshot()).sessions.find(
+			(s) => s.sessionID === "pending",
+		);
+		expect(pending?.compaction.pendingModel).toEqual({
+			original: { providerID: "acme", id: "big" },
+			compact: { providerID: "acme", id: "tiny" },
+		});
+	});
+
+	test("emits activityChanged on execution, session and compaction events", async () => {
+		const fake = await start({ options: OPTIONS, models: MODELS, rpc: true });
+		await fake.emit({
+			type: "session.created",
+			data: { sessionID: "s1", title: "One" },
+		});
+		await fake.emit(sessionEvent("session.execution.started", "s1"));
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		await fake.emit(sessionEvent("session.renamed", "s1", { title: "Two" }));
+		await fake.emit(sessionEvent("session.compaction.started", "s1"));
+		await fake.emit(sessionEvent("session.compaction.ended", "s1"));
+		await fake.emit(sessionEvent("session.deleted", "s1"));
+		const activity = fake
+			.emits()
+			.filter((event) => event.type === "activityChanged");
+		expect(activity).toEqual([
+			{
+				type: "activityChanged",
+				data: { sessionID: "s1", kind: "session.created" },
+			},
+			{
+				type: "activityChanged",
+				data: { sessionID: "s1", kind: "session.execution.started" },
+			},
+			{
+				type: "activityChanged",
+				data: { sessionID: "s1", kind: "session.execution.succeeded" },
+			},
+			{
+				type: "activityChanged",
+				data: { sessionID: "s1", kind: "session.renamed" },
+			},
+			{
+				type: "activityChanged",
+				data: { sessionID: "s1", kind: "session.compaction.started" },
+			},
+			{
+				type: "activityChanged",
+				data: { sessionID: "s1", kind: "session.compaction.ended" },
+			},
+			{
+				type: "activityChanged",
+				data: { sessionID: "s1", kind: "session.deleted" },
+			},
+		]);
+	});
+
+	test("a session lookup failure does not fail the snapshot", async () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const fake = await start({
+				options: OPTIONS,
+				models: MODELS,
+				rpc: true,
+				sessionGetFails: true,
+			});
+			await fake.emit(stepEnded("s1", { input: 90_000 }));
+			const snapshot = await fake.snapshot();
+			expect(snapshot.sessions[0]).toMatchObject({
+				sessionID: "s1",
+				context: { tokens: 90_000 },
+			});
 		} finally {
 			error.mockRestore();
 		}
