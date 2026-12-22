@@ -31,6 +31,18 @@ export const IDLE_COMPACT_MIN_TOKENS = 200_000;
 interface IdleTimer {
 	handle: ReturnType<typeof setTimeout>;
 	armedAt: number;
+	minutes: number;
+	deadline: number;
+}
+
+/** One session's idle timer, as a countdown view reads it. */
+export interface IdleStatus {
+	armed: boolean;
+	minTokens: number;
+	minutes?: number;
+	deadline?: number;
+	/** Time left when this status was read; immune to client clock skew. */
+	remainingMs?: number;
 }
 
 interface IdleMember {
@@ -46,7 +58,24 @@ interface IdleMember {
 	epochs: Map<string, number>;
 	warnedCompactUnsupported: boolean;
 	warnedOverrideUnsupported: boolean;
+	onChange?: (sessionID: string, status: IdleStatus) => void;
 }
+
+function statusOf(member: IdleMember, sessionID: string): IdleStatus {
+	const entry = member.timers.get(sessionID);
+	if (!entry) return { armed: false, minTokens: IDLE_COMPACT_MIN_TOKENS };
+	return {
+		armed: true,
+		minTokens: IDLE_COMPACT_MIN_TOKENS,
+		minutes: entry.minutes,
+		deadline: entry.deadline,
+		remainingMs: Math.max(0, entry.deadline - Date.now()),
+	};
+}
+
+const notify = (member: IdleMember, sessionID: string): void => {
+	member.onChange?.(sessionID, statusOf(member, sessionID));
+};
 
 const epochOf = (member: IdleMember, sessionID: string): number =>
 	member.epochs.get(sessionID) ?? 0;
@@ -229,6 +258,7 @@ function cancelTimer(member: IdleMember, sessionID: string): void {
 	if (!entry) return;
 	clearTimeout(entry.handle);
 	member.timers.delete(sessionID);
+	notify(member, sessionID);
 }
 
 function armTimer(
@@ -236,6 +266,7 @@ function armTimer(
 	sessionID: string,
 	delayMs: number,
 	armedAt: number,
+	minutes: number,
 ): void {
 	const handle = setTimeout(
 		() => {
@@ -243,6 +274,7 @@ function armTimer(
 			const current = member.timers.get(sessionID);
 			if (!current || current.handle !== handle) return;
 			member.timers.delete(sessionID);
+			notify(member, sessionID);
 			void attemptIdleCompact(member, sessionID, armedAt).catch((err) => {
 				if (!member.stopped) {
 					console.error(
@@ -255,7 +287,13 @@ function armTimer(
 		Math.max(0, delayMs),
 	);
 	handle.unref?.();
-	member.timers.set(sessionID, { handle, armedAt });
+	member.timers.set(sessionID, {
+		handle,
+		armedAt,
+		minutes,
+		deadline: Date.now() + Math.max(0, delayMs),
+	});
+	notify(member, sessionID);
 }
 
 function clearSession(member: IdleMember, sessionID: string): void {
@@ -436,6 +474,7 @@ async function attemptIdleCompact(
 				sessionID,
 				effectiveMs - (Date.now() - armedAt),
 				armedAt,
+				minutes,
 			);
 			return;
 		}
@@ -507,16 +546,8 @@ async function onExecutionEnded(
 	) {
 		return;
 	}
-	const settings = member.getSettings();
-	let minutes: number;
-	if (hasPerModelTimeouts(settings)) {
-		const fetched = await fetchSession(member, sessionID);
-		if (aborted()) return;
-		if (!fetched || !idleModelKey(fetched.session.model)) return;
-		minutes = effectiveIdleMinutes(settings, fetched.session.model);
-	} else {
-		minutes = settings.idleCompactMinutes;
-	}
+	const minutes = await timeoutMinutes(member, sessionID);
+	if (minutes === undefined || aborted()) return;
 	if (!(minutes > 0)) return;
 	if (aborted()) return;
 	if (
@@ -525,7 +556,30 @@ async function onExecutionEnded(
 	) {
 		return;
 	}
-	armTimer(member, sessionID, minutes * 60_000, Date.now());
+	armTimer(member, sessionID, minutes * 60_000, Date.now(), minutes);
+}
+
+/** `undefined` when per-model timeouts apply and the model cannot be read. */
+async function timeoutMinutes(
+	member: IdleMember,
+	sessionID: string,
+): Promise<number | undefined> {
+	const settings = member.getSettings();
+	if (!hasPerModelTimeouts(settings)) return settings.idleCompactMinutes;
+	const fetched = await fetchSession(member, sessionID);
+	if (!fetched || !idleModelKey(fetched.session.model)) return undefined;
+	return effectiveIdleMinutes(settings, fetched.session.model);
+}
+
+/** Drop timers that a settings change turned off, so no countdown outlives it. */
+async function onSettingsChanged(member: IdleMember): Promise<void> {
+	for (const [sessionID, entry] of [...member.timers]) {
+		const minutes = await timeoutMinutes(member, sessionID);
+		if (member.stopped) return;
+		if (minutes === 0 && member.timers.get(sessionID) === entry) {
+			cancelTimer(member, sessionID);
+		}
+	}
 }
 
 function onCompactionStarted(member: IdleMember, sessionID: string): void {
@@ -546,8 +600,10 @@ function onDeleted(member: IdleMember, sessionID: string): void {
 async function cleanup(member: IdleMember): Promise<void> {
 	if (member.stopped) return;
 	member.stopped = true;
-	for (const entry of member.timers.values()) clearTimeout(entry.handle);
-	member.timers.clear();
+	// A reload drops every timer; tell open countdowns before they go stale.
+	for (const sessionID of [...member.timers.keys()]) {
+		cancelTimer(member, sessionID);
+	}
 	member.context.clear();
 	member.compactAttempting.clear();
 	member.firing.clear();
@@ -560,9 +616,13 @@ export interface IdleAutoCompactOptions {
 	pending: Map<string, PendingOverride>;
 	compactAttempting: Set<string>;
 	getSettings: () => ContextWatchSettings;
+	/** Called after a session's timer is armed, cancelled or fired. */
+	onChange?: (sessionID: string, status: IdleStatus) => void;
 }
 
 export interface IdleAutoCompact {
+	status(sessionID: string): IdleStatus;
+	onSettingsChanged(): Promise<void>;
 	onStepEnded(sessionID: string, tokens: StepTokens | undefined): void;
 	onActivity(sessionID: string): void;
 	onExecutionEnded(sessionID: string): Promise<void>;
@@ -588,8 +648,11 @@ export async function startIdleAutoCompact(
 		epochs: new Map(),
 		warnedCompactUnsupported: false,
 		warnedOverrideUnsupported: false,
+		onChange: options.onChange,
 	};
 	return {
+		status: (sessionID) => statusOf(member, sessionID),
+		onSettingsChanged: () => onSettingsChanged(member),
 		onStepEnded: (sessionID, tokens) => onStepEnded(member, sessionID, tokens),
 		onActivity: (sessionID) => onActivity(member, sessionID),
 		onExecutionEnded: (sessionID) => onExecutionEnded(member, sessionID),

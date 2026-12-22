@@ -94,12 +94,20 @@ export default {
 		const compacting = new Set<string>();
 		const pendingOverrides = new Map<string, PendingOverride>();
 		const compactAttempting = new Set<string>();
+		let rpc: RpcRegistration | undefined;
 		const idle = await startIdleAutoCompact({
 			ctx,
 			compacting,
 			pending: pendingOverrides,
 			compactAttempting,
 			getSettings: () => readSettings(ctx.options),
+			onChange: (sessionID, status) => {
+				void rpc?.events
+					.emit("idleChanged", { sessionID, idle: status })
+					.catch((err) => {
+						console.error(`${PREFIX} idle event failed:`, err);
+					});
+			},
 		});
 		const subagents = createSubagentResolver(ctx.session);
 
@@ -150,7 +158,6 @@ export default {
 			}
 		};
 
-		let rpc: RpcRegistration | undefined;
 		if (typeof ctx.rpc?.register === "function") {
 			try {
 				rpc = await ctx.rpc.register(Contract, {
@@ -161,10 +168,18 @@ export default {
 						if (!sessionID) return { ok: false };
 						return { ok: true, status: await statusOf(sessionID) };
 					},
+					idleStatus: async (input: unknown) => {
+						const sessionID = String(
+							(input as { sessionID?: unknown } | undefined)?.sessionID ?? "",
+						);
+						if (!sessionID) return { ok: false };
+						return { ok: true, idle: idle.status(sessionID) };
+					},
 					getSettings: async () => readSettings(ctx.options),
 					setSetting: async (input: unknown) => {
 						const raw = input as { key?: unknown; value?: unknown } | undefined;
 						const result = writeSetting(raw?.key, raw?.value);
+						if (result.ok) await idle.onSettingsChanged();
 						if (result.ok && rpc) {
 							try {
 								await rpc.events.emit("settingsChanged", {

@@ -68,6 +68,8 @@ interface Fix {
 	switchModelError?: unknown;
 	noGet?: boolean;
 	noSwitchModel?: boolean;
+	/** Registers the RPC; its status events add session.get calls. */
+	rpc?: boolean;
 	getFailure?: (call: number, input: { sessionID: string }) => unknown;
 	compactHandler?: (input: { sessionID: string }) => void | Promise<void>;
 	switchModelHandler?: (input: {
@@ -234,9 +236,34 @@ function makeFake(fix: Fix = {}) {
 		},
 	};
 
+	const idleEvents: Array<{ sessionID: string; armed: boolean }> = [];
+	let handlers: Record<string, (input: unknown) => Promise<unknown>> = {};
+
 	const ctx: PluginContext = {
 		options: fix.options,
 		storage,
+		...(fix.rpc && {
+			rpc: {
+				register: async (_contract, registered) => {
+					handlers = registered as typeof handlers;
+					return {
+						events: {
+							emit: async (type: string, data: unknown) => {
+								if (type !== "idleChanged") return;
+								const event = data as {
+									sessionID: string;
+									idle: { armed: boolean };
+								};
+								idleEvents.push({
+									sessionID: event.sessionID,
+									armed: event.idle.armed,
+								});
+							},
+						},
+					};
+				},
+			},
+		}),
 		model: {
 			list: async () => ({ data: fix.models ?? MODELS }),
 		},
@@ -296,6 +323,13 @@ function makeFake(fix: Fix = {}) {
 		context,
 		advance,
 		disposals: () => disposals,
+		idleEvents,
+		idleStatus: async (sessionID: string) =>
+			handlers.idleStatus?.({ sessionID }),
+		writeSetting: async (key: string, value: unknown) => {
+			await handlers.setSetting?.({ key, value });
+			await flush();
+		},
 		aborted: () => abortSignal?.aborted === true,
 		setCompactError: (error: unknown) => {
 			compactError = error;
@@ -1163,5 +1197,82 @@ describe("idle auto-compaction", () => {
 		await schedule(fake, "s1");
 		await fake.advance(5 * MINUTE);
 		expect(fake.calls.compact).toHaveLength(2);
+	});
+});
+
+describe("idle status for countdown views", () => {
+	const OFF = { armed: false, minTokens: IDLE_COMPACT_MIN_TOKENS };
+
+	test("reports the time left while armed and announces arm and cancel", async () => {
+		const fake = await start({ rpc: true, sessions: [withRecord("s1")] });
+		expect(await fake.idleStatus("s1")).toEqual({ ok: true, idle: OFF });
+		await schedule(fake, "s1");
+		await fake.advance(2 * MINUTE);
+		expect(await fake.idleStatus("s1")).toEqual({
+			ok: true,
+			idle: {
+				armed: true,
+				minTokens: IDLE_COMPACT_MIN_TOKENS,
+				minutes: 5,
+				deadline: BASE + 5 * MINUTE,
+				remainingMs: 3 * MINUTE,
+			},
+		});
+		await fake.emit(sessionEvent("session.execution.started", "s1"));
+		expect(await fake.idleStatus("s1")).toEqual({ ok: true, idle: OFF });
+		expect(fake.idleEvents).toEqual([
+			{ sessionID: "s1", armed: true },
+			{ sessionID: "s1", armed: false },
+		]);
+	});
+
+	test("disarms when the timer fires", async () => {
+		const fake = await start({ rpc: true, sessions: [withRecord("s1")] });
+		await schedule(fake, "s1");
+		await fake.advance(5 * MINUTE);
+		expect(await fake.idleStatus("s1")).toEqual({ ok: true, idle: OFF });
+		expect(fake.idleEvents.at(-1)).toEqual({ sessionID: "s1", armed: false });
+		expect(compactedIds(fake)).toEqual(["s1"]);
+	});
+
+	test("moves the deadline when a longer timeout defers the fire", async () => {
+		const fake = await start({ rpc: true, sessions: [withRecord("s1")] });
+		await schedule(fake, "s1");
+		writeSetting("idleCompactMinutes", 8);
+		await fake.advance(5 * MINUTE);
+		expect(await fake.idleStatus("s1")).toMatchObject({
+			idle: { armed: true, minutes: 8, deadline: BASE + 8 * MINUTE },
+		});
+	});
+
+	test("turning idle compaction off disarms armed timers at once", async () => {
+		const fake = await start({
+			rpc: true,
+			sessions: [withRecord("s1"), withRecord("s2", { model: FAST })],
+		});
+		await schedule(fake, "s1");
+		await schedule(fake, "s2");
+		await fake.writeSetting("idleCompactByModel", { "acme/fast": 0 });
+		expect(await fake.idleStatus("s1")).toMatchObject({
+			idle: { armed: true },
+		});
+		expect(await fake.idleStatus("s2")).toEqual({ ok: true, idle: OFF });
+		await fake.writeSetting("idleCompactByModel", {});
+		await fake.writeSetting("idleCompactMinutes", 0);
+		expect(await fake.idleStatus("s1")).toEqual({ ok: true, idle: OFF });
+		await fake.advance(10 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+	});
+
+	test("a reload announces that armed timers are gone", async () => {
+		const fake = await start({ rpc: true, sessions: [withRecord("s1")] });
+		await schedule(fake, "s1");
+		await fake.dispose();
+		expect(fake.idleEvents.at(-1)).toEqual({ sessionID: "s1", armed: false });
+	});
+
+	test("rejects an empty session ID", async () => {
+		const fake = await start({ rpc: true });
+		expect(await fake.idleStatus("")).toEqual({ ok: false });
 	});
 });

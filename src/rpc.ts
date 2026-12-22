@@ -48,6 +48,19 @@ const SETTINGS_SCHEMA = {
 	additionalProperties: false,
 } as const;
 
+const IDLE_SCHEMA = {
+	type: "object",
+	properties: {
+		armed: { type: "boolean" },
+		minTokens: { type: "number" },
+		minutes: { type: "number" },
+		deadline: { type: "number" },
+		remainingMs: { type: "number" },
+	},
+	required: ["armed", "minTokens"],
+	additionalProperties: false,
+} as const;
+
 export const Contract = {
 	id: RPC_ID,
 	methods: {
@@ -63,6 +76,23 @@ export const Contract = {
 				properties: {
 					ok: { type: "boolean" },
 					status: { type: "object", additionalProperties: true },
+				},
+				required: ["ok"],
+				additionalProperties: false,
+			},
+		},
+		idleStatus: {
+			input: {
+				type: "object",
+				properties: { sessionID: { type: "string" } },
+				required: ["sessionID"],
+				additionalProperties: false,
+			},
+			output: {
+				type: "object",
+				properties: {
+					ok: { type: "boolean" },
+					idle: IDLE_SCHEMA,
 				},
 				required: ["ok"],
 				additionalProperties: false,
@@ -106,6 +136,17 @@ export const Contract = {
 					status: { type: "object", additionalProperties: true },
 				},
 				required: ["sessionID", "status"],
+				additionalProperties: false,
+			},
+		},
+		idleChanged: {
+			schema: {
+				type: "object",
+				properties: {
+					sessionID: { type: "string" },
+					idle: IDLE_SCHEMA,
+				},
+				required: ["sessionID", "idle"],
 				additionalProperties: false,
 			},
 		},
