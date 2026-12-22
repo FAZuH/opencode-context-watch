@@ -1,3 +1,20 @@
+## [1.0.8](https://github.com/FAZuH/opencode-context-watch/compare/v1.0.7...v1.0.8) (2026-12-22)
+
+
+### Features
+
+* **plugin:** add compact model override for compact_context ([88ea3d8](https://github.com/FAZuH/opencode-context-watch/commit/88ea3d8e78eb10be0de096ee7d6aabdb43f5a709))
+* **plugin:** auto-compact idle sessions after timeout ([0058975](https://github.com/FAZuH/opencode-context-watch/commit/00589757000fbf569d557d663c38c8a8f7fba572))
+* **plugin:** compact_context takes no input and posts continue ([5b0ee30](https://github.com/FAZuH/opencode-context-watch/commit/5b0ee30d2cd79ea3e6d450e8ec4a718e23c4f7dd))
+* **plugin:** expose the idle compaction countdown over RPC ([c6a254a](https://github.com/FAZuH/opencode-context-watch/commit/c6a254a022ccab05f6b575296df0e0bfb41d3b1a))
+* **plugin:** store Context Watch settings in XDG state and expose RPC ([c7af4fb](https://github.com/FAZuH/opencode-context-watch/commit/c7af4fb9fe2cc9a4d79f900e983af5140e263d4b))
+
+
+### Bug Fixes
+
+* **plugin:** long idle timeouts no longer overflow the timer ([7e876be](https://github.com/FAZuH/opencode-context-watch/commit/7e876bed7134fee829d63363b07c34fe80c6db14))
+* **plugin:** make idle compaction event-driven and gate subagents ([f0f2fe1](https://github.com/FAZuH/opencode-context-watch/commit/f0f2fe11988576e823e6aae278e287625baffcbb))
+
 ## [1.0.7](https://github.com/FAZuH/opencode-context-watch/compare/v1.0.6...v1.0.7) (2026-11-20)
 
 
