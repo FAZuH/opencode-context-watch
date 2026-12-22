@@ -1,4 +1,4 @@
-# CONTEXT.md — opencode-context-watch domain model
+# Domain model
 
 Ubiquitous language for the plugin. These terms name the seams the code is
 split along; use them in code, docs and reviews.

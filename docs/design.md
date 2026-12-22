@@ -372,7 +372,7 @@ stable error without writing for an invalid key or value.
 | `message` | default template | Injection template; placeholders `{usage}` `{percent}` `{tokens}` `{window}`. |
 | `sidebar` | `true` | Show the TUI sidebar section. |
 | `compactModel` | `null` | Model ref `{ providerID, id, variant? }` for manual `compact_context` and idle auto-compaction; `null` disables model switching. |
-| `idleCompactMinutes` | `5` | Minutes idle before auto-compaction; `0` disables. |
+| `idleCompactMinutes` | `"auto"` | Minutes from the last request before idle auto-compaction; `"auto"` is 90% of the model `cache.ttl`, else 4 minutes; `0` disables. |
 | `idleCompactByModel` | `{}` | Map `"providerID/id"` to minutes overriding the default; `0` disables that model. Keys are trimmed and split on the first `/`. |
 | `idleCompactSubagents` | `false` | Allow idle auto-compaction of subagent sessions (`parentID` non-empty). |
 | `compactSubagents` | `false` | Allow threshold warnings and `compact_context` for subagent sessions; separate from idle auto-compaction. Host auto-compaction is outside plugin control. |
