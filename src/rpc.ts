@@ -65,6 +65,117 @@ const IDLE_SCHEMA = {
 	additionalProperties: false,
 } as const;
 
+const MODEL_REF_SCHEMA = {
+	type: "object",
+	properties: {
+		providerID: { type: "string" },
+		id: { type: "string" },
+		variant: { type: "string" },
+	},
+	required: ["providerID", "id"],
+	additionalProperties: false,
+} as const;
+
+const IDLE_SNAPSHOT_SCHEMA = {
+	type: "object",
+	properties: {
+		armed: { type: "boolean" },
+		minTokens: { type: "number" },
+		minutes: { type: "number" },
+		armedAt: { type: "number" },
+		lastRequestAt: { type: "number" },
+		deadline: { type: "number" },
+		remainingMs: { type: "number" },
+	},
+	required: ["armed", "minTokens"],
+	additionalProperties: false,
+} as const;
+
+const CONTEXT_SNAPSHOT_SCHEMA = {
+	type: "object",
+	properties: {
+		tokens: { type: "number" },
+		window: { type: "number" },
+		percent: { type: "number" },
+		warnPercent: { type: ["number", "null"] },
+		warnTokens: { type: ["number", "null"] },
+		over: { type: "boolean" },
+		lastStepAt: { type: "number" },
+	},
+	required: ["warnPercent", "warnTokens", "over"],
+	additionalProperties: false,
+} as const;
+
+const COMPACTION_SNAPSHOT_SCHEMA = {
+	type: "object",
+	properties: {
+		active: { type: "boolean" },
+		startedAt: { type: "number" },
+		reason: { type: "string" },
+		attemptPending: { type: "boolean" },
+		pendingModel: {
+			type: "object",
+			properties: {
+				original: MODEL_REF_SCHEMA,
+				compact: MODEL_REF_SCHEMA,
+			},
+			required: ["original", "compact"],
+			additionalProperties: false,
+		},
+	},
+	required: ["active", "attemptPending"],
+	additionalProperties: false,
+} as const;
+
+const SUBAGENT_SNAPSHOT_SCHEMA = {
+	type: "object",
+	properties: {
+		sessionID: { type: "string" },
+		title: { type: "string" },
+		agent: { type: "string" },
+		startedAt: { type: "number" },
+		elapsedMs: { type: "number" },
+		idle: IDLE_SNAPSHOT_SCHEMA,
+	},
+	required: ["sessionID", "startedAt", "elapsedMs", "idle"],
+	additionalProperties: false,
+} as const;
+
+const SESSION_SNAPSHOT_SCHEMA = {
+	type: "object",
+	properties: {
+		sessionID: { type: "string" },
+		title: { type: "string" },
+		directory: { type: "string" },
+		parentID: { type: "string" },
+		isSubagent: { type: "boolean" },
+		agent: { type: "string" },
+		model: MODEL_REF_SCHEMA,
+		state: {
+			type: "string",
+			enum: ["idle", "busy", "retry", "compacting", "unknown"],
+		},
+		outcome: { type: "string" },
+		context: CONTEXT_SNAPSHOT_SCHEMA,
+		compaction: COMPACTION_SNAPSHOT_SCHEMA,
+		idle: IDLE_SNAPSHOT_SCHEMA,
+		subagents: {
+			type: "array",
+			items: SUBAGENT_SNAPSHOT_SCHEMA,
+		},
+	},
+	required: [
+		"sessionID",
+		"isSubagent",
+		"state",
+		"context",
+		"compaction",
+		"idle",
+		"subagents",
+	],
+	additionalProperties: false,
+} as const;
+
 export const Contract = {
 	id: RPC_ID,
 	methods: {
@@ -99,6 +210,26 @@ export const Contract = {
 					idle: IDLE_SCHEMA,
 				},
 				required: ["ok"],
+				additionalProperties: false,
+			},
+		},
+		snapshot: {
+			input: {
+				type: "object",
+				properties: {},
+				additionalProperties: false,
+			},
+			output: {
+				type: "object",
+				properties: {
+					ok: { type: "boolean" },
+					generatedAt: { type: "number" },
+					sessions: {
+						type: "array",
+						items: SESSION_SNAPSHOT_SCHEMA,
+					},
+				},
+				required: ["ok", "generatedAt", "sessions"],
 				additionalProperties: false,
 			},
 		},
@@ -161,6 +292,16 @@ export const Contract = {
 					settings: SETTINGS_SCHEMA,
 				},
 				required: ["settings"],
+				additionalProperties: false,
+			},
+		},
+		activityChanged: {
+			schema: {
+				type: "object",
+				properties: {
+					sessionID: { type: "string" },
+					kind: { type: "string" },
+				},
 				additionalProperties: false,
 			},
 		},

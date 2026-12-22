@@ -20,6 +20,7 @@ import {
 } from "../src/idle";
 import plugin from "../src/index";
 import { setSetting as writeSetting } from "../src/settings";
+import type { SnapshotResult } from "../src/snapshot";
 import type {
 	ContextEvent,
 	ContextMessage,
@@ -50,6 +51,8 @@ const DEEPSEEK: ModelRef = {
 interface FakeSession {
 	id: string;
 	parentID?: string;
+	title?: string;
+	agent?: string;
 	model?: ModelRef;
 	tokens?: StepTokens;
 	time?: {
@@ -237,6 +240,7 @@ function makeFake(fix: Fix = {}) {
 	};
 
 	const idleEvents: Array<{ sessionID: string; armed: boolean }> = [];
+	const activityEvents: Array<{ sessionID?: string; kind?: string }> = [];
 	let handlers: Record<string, (input: unknown) => Promise<unknown>> = {};
 
 	const ctx: PluginContext = {
@@ -249,6 +253,12 @@ function makeFake(fix: Fix = {}) {
 					return {
 						events: {
 							emit: async (type: string, data: unknown) => {
+								if (type === "activityChanged") {
+									activityEvents.push(
+										data as { sessionID?: string; kind?: string },
+									);
+									return;
+								}
 								if (type !== "idleChanged") return;
 								const event = data as {
 									sessionID: string;
@@ -324,8 +334,11 @@ function makeFake(fix: Fix = {}) {
 		advance,
 		disposals: () => disposals,
 		idleEvents,
+		activityEvents,
 		idleStatus: async (sessionID: string) =>
 			handlers.idleStatus?.({ sessionID }),
+		snapshot: async (): Promise<SnapshotResult> =>
+			(await handlers.snapshot?.({})) as SnapshotResult,
 		writeSetting: async (key: string, value: unknown) => {
 			await handlers.setSetting?.({ key, value });
 			await flush();
@@ -1681,5 +1694,130 @@ describe("idle timer follows the prompt cache like session warming", () => {
 		await fake.emit(stepEnded("child", highTokens()));
 		await fake.advance(4 * MINUTE);
 		expect(compactedIds(fake)).toEqual(["parent"]);
+	});
+});
+
+describe("snapshot idle and subagent state", () => {
+	const find = (snapshot: SnapshotResult, sessionID: string) =>
+		snapshot.sessions.find((session) => session.sessionID === sessionID);
+
+	test("armed idle snapshot includes armedAt, lastRequestAt and countdown without changing idleStatus", async () => {
+		const fake = await start({ rpc: true, sessions: [withRecord("s1")] });
+		await schedule(fake, "s1");
+		await fake.advance(2 * MINUTE);
+		const snapshot = await fake.snapshot();
+		expect(find(snapshot, "s1")?.idle).toEqual({
+			armed: true,
+			minTokens: 200_000,
+			minutes: 4,
+			armedAt: BASE,
+			lastRequestAt: BASE,
+			deadline: BASE + 4 * MINUTE,
+			remainingMs: 2 * MINUTE,
+		});
+		expect(await fake.idleStatus("s1")).toEqual({
+			ok: true,
+			idle: {
+				armed: true,
+				minTokens: 200_000,
+				minutes: 4,
+				deadline: BASE + 4 * MINUTE,
+				remainingMs: 2 * MINUTE,
+			},
+		});
+	});
+
+	test("unarmed idle snapshot includes minTokens and lastRequestAt only when seen", async () => {
+		const fake = await start({ rpc: true, sessions: [withRecord("s1")] });
+		await fake.emit(stepEnded("s1", { input: 100 }));
+		expect(find(await fake.snapshot(), "s1")?.idle).toEqual({
+			armed: false,
+			minTokens: 200_000,
+		});
+		await fake.context("s1");
+		expect(find(await fake.snapshot(), "s1")?.idle).toEqual({
+			armed: false,
+			minTokens: 200_000,
+			lastRequestAt: BASE,
+		});
+	});
+
+	test("running subagents list elapsed time and child idle state", async () => {
+		const fake = await start({
+			rpc: true,
+			sessions: [
+				withRecord("parent", { title: "Parent", agent: "build" }),
+				withRecord("child", {
+					parentID: "parent",
+					title: "Explore",
+					agent: "explore",
+				}),
+			],
+		});
+		await fake.context("parent");
+		await fake.context("child");
+		await fake.emit(sessionEvent("session.execution.started", "child"));
+		await fake.advance(2 * MINUTE);
+		const snapshot = await fake.snapshot();
+		const parent = find(snapshot, "parent");
+		const child = find(snapshot, "child");
+		expect(parent?.subagents).toEqual([
+			{
+				sessionID: "child",
+				title: "Explore",
+				agent: "explore",
+				startedAt: BASE,
+				elapsedMs: 2 * MINUTE,
+				idle: { armed: false, minTokens: 200_000, lastRequestAt: BASE },
+			},
+		]);
+		expect(child).toMatchObject({
+			parentID: "parent",
+			isSubagent: true,
+			state: "busy",
+			title: "Explore",
+			agent: "explore",
+		});
+	});
+
+	test("compaction snapshot reports attemptPending and pendingModel during an idle attempt", async () => {
+		const entered = deferred();
+		const gate = deferred();
+		const fake = await start({
+			rpc: true,
+			options: { compactModel: FAST },
+			sessions: [withRecord("s1", { model: BIG })],
+			compactHandler: async () => {
+				entered.resolve();
+				await gate.promise;
+			},
+		});
+		await schedule(fake, "s1");
+		await fake.advance(5 * MINUTE);
+		await entered.promise;
+		const during = find(await fake.snapshot(), "s1");
+		expect(during?.compaction).toEqual({
+			active: false,
+			attemptPending: true,
+			pendingModel: { original: BIG, compact: FAST },
+		});
+		gate.resolve();
+		await flush();
+		const after = find(await fake.snapshot(), "s1");
+		expect(after?.compaction).toEqual({
+			active: false,
+			attemptPending: false,
+			pendingModel: { original: BIG, compact: FAST },
+		});
+	});
+
+	test("an instance that never saw the request snapshots an unarmed idle state", async () => {
+		const fake = await start({ rpc: true, sessions: [withRecord("s1")] });
+		await fake.emit(stepEnded("s1", highTokens()));
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		const s1 = find(await fake.snapshot(), "s1");
+		expect(s1?.idle).toEqual({ armed: false, minTokens: 200_000 });
+		expect(s1?.compaction).toEqual({ active: false, attemptPending: false });
+		expect(s1?.context.tokens).toBe(200_000);
 	});
 });

@@ -25,6 +25,11 @@ split along; use them in code, docs and reviews.
 | **Normal subagent gate** | Boolean setting `compactSubagents` (default `false`) that allows threshold warnings and the `compact_context` tool for subagent sessions (`parentID` non-empty). With `false`, subagents skip assessment/warnings/verbose logs and the tool returns a disabled failure before compacting or prompting. Read fresh per hook/tool call; host threshold auto-compaction is outside plugin control. |
 | **Subagent resolver** | Shared cached lookup of `session.get` `parentID` (direct or `{ data }` envelope) per session; missing/failing lookup falls back to root, and `session.deleted`/cleanup clears entries. |
 | **Idle auto-compaction** | Compaction triggered after an idle timer fires: skipped for missing, busy/archived, below-threshold, compacting, pending, or in-flight sessions, and for subagent sessions unless the idle opt-in is true; calls `session.compact` only and never `session.prompt`. A failed compaction does not retry until a later turn records a qualifying step. |
+| **Session metadata** | Per-session `title`, `directory`, `parentID`, `agent`, and `model` tracked from `session.created`/`session.renamed`, with a cached lazy `ctx.session.get` fallback; cleared on `session.deleted`. |
+| **Execution start** | Per-session timestamp recorded on `session.execution.started`, cleared on `session.execution.succeeded/failed/interrupted` and `session.deleted`; drives running-subagent elapsed time and the `busy` state. |
+| **Compaction metadata** | Per-session `startedAt` and optional `reason` recorded on `session.compaction.started`, cleared on compaction end/failure and deletion. |
+| **Session snapshot** | Per-instance `snapshot` RPC result for tracked sessions: identity, state/outcome, context usage, compaction state, idle snapshot, and running direct-child subagents. `idleStatus` keeps its narrower shape. |
+| **Activity change** | Best-effort `activityChanged` event `{ sessionID?, kind? }` emitted on execution start/end, session created/renamed/deleted, and compaction start/end/fail so panels refresh snapshots without polling. |
 
 ## Module map
 
@@ -34,6 +39,8 @@ split along; use them in code, docs and reviews.
 | `src/subagent.ts` | Cached `parentID` lookup (direct and `{ data }` envelope) shared by the context hook, `compact_context` tool, and idle fire check; forget on deletion, fallback to root on missing/failing `session.get`. |
 | `src/compact.ts` | The `compact_context` tool definition and compact-model override lifecycle: session resolution, subagent gate, switch/compact/restore, pending overrides (including no-continue idle overrides), event handlers, error-to-result handling. |
 | `src/context.ts` | Pure usage totals, threshold assessment, warning text, synthetic message. |
-| `src/idle.ts` | Idle-period domain: effective per-model timeouts, effective `idleCompactMinTokens` threshold, step context tracking, execution-end scheduling, fire checks, live threshold re-check, subagent gate, activity cancel, idle compaction with no continuation, cleanup. |
+| `src/idle.ts` | Idle-period domain: effective per-model timeouts, effective `idleCompactMinTokens` threshold, step context tracking, execution-end scheduling, fire checks, live threshold re-check, subagent gate, activity cancel, idle compaction with no continuation, idle status/snapshot, tracked sessions, cleanup. |
+| `src/snapshot.ts` | Snapshot RPC data shapes and session metadata parsing/merging helpers. |
+| `src/rpc.ts` | The `context-watch` RPC contract schemas for methods (`status`, `idleStatus`, `snapshot`, `getSettings`, `setSetting`) and events (`changed`, `idleChanged`, `activityChanged`, `settingsChanged`). |
 | `src/types.ts` | Narrow structural types for the V2 context members the plugin calls, including `session.switchModel`, `session.get`, `session.compact`, and `SessionInfo` `parentID`/time/tokens/model. |
-| `src/index.ts` | Composition root: model-window map, usage cache, pending override map, idle controller, subagent resolver, context hook, events, cleanup. |
+| `src/index.ts` | Composition root: model-window map, usage cache, pending override map, session metadata/state/execution/compaction tracking, idle controller, subagent resolver, snapshot builder, context hook, events, cleanup. |

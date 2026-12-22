@@ -21,7 +21,20 @@ import {
 	readSettings,
 	setSetting as writeSetting,
 } from "./settings";
-import { contextStatus } from "./status";
+import {
+	type SessionContextSnapshot,
+	type SessionMetadata,
+	type SessionSnapshot,
+	type SessionState,
+	type SnapshotResult,
+	type SubagentSnapshot,
+	mergeMetadata,
+	metadataFrom,
+	renamedTitle,
+	sessionIDFromData,
+	sessionRecordOf,
+} from "./snapshot";
+import { type ContextStatus, contextStatus } from "./status";
 import { createSubagentResolver } from "./subagent";
 import type {
 	PluginContext,
@@ -94,6 +107,16 @@ export default {
 		const compacting = new Set<string>();
 		const pendingOverrides = new Map<string, PendingOverride>();
 		const compactAttempting = new Set<string>();
+		const sessionMeta = new Map<string, SessionMetadata>();
+		const metaFetched = new Set<string>();
+		const lastStatus = new Map<string, SessionState>();
+		const runningSince = new Map<string, number>();
+		const outcomes = new Map<string, string>();
+		const compactionMeta = new Map<
+			string,
+			{ startedAt: number; reason?: string }
+		>();
+		const lastStepAt = new Map<string, number>();
 		let rpc: RpcRegistration | undefined;
 		const idle = await startIdleAutoCompact({
 			ctx,
@@ -121,6 +144,165 @@ export default {
 				settings,
 				compacting.has(sessionID),
 			);
+		};
+
+		const statusTypeOf = (status: unknown): SessionState => {
+			const raw =
+				typeof status === "string"
+					? status
+					: status && typeof status === "object"
+						? (status as { type?: unknown }).type
+						: undefined;
+			if (typeof raw !== "string") return "unknown";
+			const type = raw.trim().toLowerCase();
+			if (type === "busy" || type === "retry" || type === "idle") return type;
+			return "unknown";
+		};
+
+		const stateOf = (sessionID: string): SessionState => {
+			if (compacting.has(sessionID)) return "compacting";
+			const status = lastStatus.get(sessionID);
+			if (status === "retry") return "retry";
+			if (status === "busy" || runningSince.has(sessionID)) return "busy";
+			if (status === "idle") return "idle";
+			return "unknown";
+		};
+
+		const contextSnapshotOf = (
+			status: ContextStatus,
+			stepAt: number | undefined,
+		): SessionContextSnapshot => ({
+			...(status.tokens !== undefined ? { tokens: status.tokens } : {}),
+			...(status.window !== undefined ? { window: status.window } : {}),
+			...(status.percent !== undefined ? { percent: status.percent } : {}),
+			warnPercent: status.warnPercent,
+			warnTokens: status.warnTokens,
+			over: status.over,
+			...(stepAt !== undefined ? { lastStepAt: stepAt } : {}),
+		});
+
+		const metadataFor = async (sessionID: string): Promise<SessionMetadata> => {
+			const existing = sessionMeta.get(sessionID);
+			if (metaFetched.has(sessionID)) return existing ?? {};
+			if (typeof ctx.session.get !== "function") return existing ?? {};
+			metaFetched.add(sessionID);
+			try {
+				const result = await ctx.session.get({ sessionID });
+				const record = sessionRecordOf(result);
+				if (!record) return existing ?? {};
+				const merged = mergeMetadata(existing ?? {}, metadataFrom(record));
+				sessionMeta.set(sessionID, merged);
+				return merged;
+			} catch {
+				return existing ?? {};
+			}
+		};
+
+		const trackedSessionIDs = (): string[] => {
+			const ids = new Set<string>([
+				...sessionMeta.keys(),
+				...usage.keys(),
+				...lastStepAt.keys(),
+				...idle.trackedSessions(),
+				...runningSince.keys(),
+				...lastStatus.keys(),
+				...outcomes.keys(),
+				...compacting,
+				...compactAttempting,
+				...pendingOverrides.keys(),
+				...compactionMeta.keys(),
+			]);
+			return [...ids];
+		};
+
+		const compareIDs = (a: string, b: string): number =>
+			a < b ? -1 : a > b ? 1 : 0;
+
+		const buildSnapshot = async (): Promise<SnapshotResult> => {
+			const now = Date.now();
+			const ids = trackedSessionIDs().sort(compareIDs);
+			const metadata = new Map<string, SessionMetadata>();
+			for (const sessionID of ids) {
+				try {
+					metadata.set(sessionID, await metadataFor(sessionID));
+				} catch {
+					metadata.set(sessionID, {});
+				}
+			}
+			const sessions: SessionSnapshot[] = [];
+			for (const sessionID of ids) {
+				try {
+					const meta = metadata.get(sessionID) ?? {};
+					const parentID = meta.parentID;
+					const isSubagent =
+						typeof parentID === "string" && parentID.trim().length > 0;
+					const childIDs = ids
+						.filter((id) => {
+							if (id === sessionID) return false;
+							const child = metadata.get(id);
+							return child?.parentID === sessionID;
+						})
+						.sort(compareIDs);
+					const subagents: SubagentSnapshot[] = [];
+					for (const childID of childIDs) {
+						const startedAt = runningSince.get(childID);
+						if (startedAt === undefined) continue;
+						const child = metadata.get(childID) ?? {};
+						subagents.push({
+							sessionID: childID,
+							...(child.title !== undefined ? { title: child.title } : {}),
+							...(child.agent !== undefined ? { agent: child.agent } : {}),
+							startedAt,
+							elapsedMs: Math.max(0, now - startedAt),
+							idle: idle.snapshot(childID),
+						});
+					}
+					const compMeta = compactionMeta.get(sessionID);
+					const pending = pendingOverrides.get(sessionID);
+					const outcome = outcomes.get(sessionID);
+					const context = contextSnapshotOf(
+						await statusOf(sessionID),
+						lastStepAt.get(sessionID),
+					);
+					sessions.push({
+						sessionID,
+						...(meta.title !== undefined ? { title: meta.title } : {}),
+						...(meta.directory !== undefined
+							? { directory: meta.directory }
+							: {}),
+						...(parentID !== undefined ? { parentID } : {}),
+						isSubagent,
+						...(meta.agent !== undefined ? { agent: meta.agent } : {}),
+						...(meta.model !== undefined ? { model: meta.model } : {}),
+						state: stateOf(sessionID),
+						...(outcome !== undefined ? { outcome } : {}),
+						context,
+						compaction: {
+							active: compacting.has(sessionID),
+							...(compMeta?.startedAt !== undefined
+								? { startedAt: compMeta.startedAt }
+								: {}),
+							...(compMeta?.reason !== undefined
+								? { reason: compMeta.reason }
+								: {}),
+							attemptPending: compactAttempting.has(sessionID),
+							...(pending
+								? {
+										pendingModel: {
+											original: { ...pending.original },
+											compact: { ...pending.compact },
+										},
+									}
+								: {}),
+						},
+						idle: idle.snapshot(sessionID),
+						subagents,
+					});
+				} catch (err) {
+					console.error(`${PREFIX} snapshot failed for ${sessionID}:`, err);
+				}
+			}
+			return { ok: true, generatedAt: now, sessions };
 		};
 
 		/**
@@ -175,6 +357,7 @@ export default {
 						if (!sessionID) return { ok: false };
 						return { ok: true, idle: idle.status(sessionID) };
 					},
+					snapshot: async () => buildSnapshot(),
 					getSettings: async () => readSettings(ctx.options),
 					setSetting: async (input: unknown) => {
 						const raw = input as { key?: unknown; value?: unknown } | undefined;
@@ -210,6 +393,21 @@ export default {
 			}
 		};
 
+		const emitActivity = async (
+			sessionID: string | undefined,
+			kind: string,
+		) => {
+			if (!rpc) return;
+			try {
+				await rpc.events.emit("activityChanged", {
+					...(sessionID ? { sessionID } : {}),
+					kind,
+				});
+			} catch (err) {
+				console.error(`${PREFIX} activity event failed:`, err);
+			}
+		};
+
 		const cancel = new AbortController();
 		void (async () => {
 			try {
@@ -220,18 +418,63 @@ export default {
 					if (event.type === "session.status") {
 						if (sessionID) {
 							const data = event.data as { status?: unknown } | undefined;
+							lastStatus.set(sessionID, statusTypeOf(data?.status));
 							if (isBusyStatus(data?.status)) idle.onActivity(sessionID);
+						}
+						continue;
+					}
+					if (event.type === "session.created") {
+						const createdID = sessionIDFromData(event.data);
+						if (createdID) {
+							const merged = mergeMetadata(
+								sessionMeta.get(createdID) ?? {},
+								metadataFrom(event.data),
+							);
+							sessionMeta.set(createdID, merged);
+							metaFetched.add(createdID);
+							await emitActivity(createdID, event.type);
+						}
+						continue;
+					}
+					if (event.type === "session.renamed") {
+						if (sessionID) {
+							const title = renamedTitle(event.data);
+							if (title !== undefined) {
+								sessionMeta.set(
+									sessionID,
+									mergeMetadata(sessionMeta.get(sessionID) ?? {}, {
+										title,
+									}),
+								);
+							}
+							await emitActivity(sessionID, event.type);
 						}
 						continue;
 					}
 					if (sessionID && ACTIVITY_EVENT_TYPES.has(event.type)) {
 						idle.onActivity(sessionID);
 					}
+					if (event.type === "session.execution.started") {
+						if (sessionID) {
+							runningSince.set(sessionID, Date.now());
+							outcomes.delete(sessionID);
+							await emitActivity(sessionID, event.type);
+						}
+						continue;
+					}
 					if (event.type === "session.compaction.started") {
 						if (sessionID) {
 							compacting.add(sessionID);
+							const data = event.data as { reason?: unknown } | undefined;
+							compactionMeta.set(sessionID, {
+								startedAt: Date.now(),
+								...(typeof data?.reason === "string"
+									? { reason: data.reason }
+									: {}),
+							});
 							idle.onCompactionStarted(sessionID);
 							await publish(sessionID);
+							await emitActivity(sessionID, event.type);
 						}
 						continue;
 					}
@@ -243,8 +486,10 @@ export default {
 						// exists. Drop it and wait for the next completed step.
 						if (sessionID) {
 							compacting.delete(sessionID);
+							compactionMeta.delete(sessionID);
 							usage.delete(sessionID);
 							lastWarned.delete(sessionID);
+							lastStepAt.delete(sessionID);
 							idle.onCompactionEnded(sessionID);
 							if (event.type === "session.compaction.ended") {
 								await handleCompactionEnded(
@@ -260,6 +505,7 @@ export default {
 								);
 							}
 							await publish(sessionID);
+							await emitActivity(sessionID, event.type);
 						}
 						continue;
 					}
@@ -270,13 +516,28 @@ export default {
 							lastWindow.delete(sessionID);
 							compacting.delete(sessionID);
 							pendingOverrides.delete(sessionID);
+							compactAttempting.delete(sessionID);
+							compactionMeta.delete(sessionID);
+							lastStepAt.delete(sessionID);
+							sessionMeta.delete(sessionID);
+							metaFetched.delete(sessionID);
+							lastStatus.delete(sessionID);
+							runningSince.delete(sessionID);
+							outcomes.delete(sessionID);
 							subagents.forget(sessionID);
 							idle.onDeleted(sessionID);
+							await emitActivity(sessionID, event.type);
 						}
 						continue;
 					}
 					if (sessionID && EXECUTION_END_EVENT_TYPES.has(event.type)) {
+						runningSince.delete(sessionID);
+						outcomes.set(
+							sessionID,
+							event.type.slice(event.type.lastIndexOf(".") + 1),
+						);
 						await idle.onExecutionEnded(sessionID);
+						await emitActivity(sessionID, event.type);
 						continue;
 					}
 					if (event.type !== "session.step.ended") continue;
@@ -287,6 +548,7 @@ export default {
 					idle.onStepEnded(step.sessionID, step.tokens);
 					if (!step.tokens) continue;
 					usage.set(step.sessionID, step.tokens);
+					lastStepAt.set(step.sessionID, Date.now());
 					await publish(step.sessionID);
 				}
 			} catch (err) {

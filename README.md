@@ -49,6 +49,8 @@ If a session ends a turn with at least `idleCompactMinTokens` tokens of context 
 
 In the TUI, open the **Context Watch** sidebar section to see how full the context is and when a compaction is due. `/context-watch` shows or hides it.
 
+The plugin's `context-watch` RPC also serves a `snapshot` method for the Auto Compact panel: per tracked session it reports identity, context usage, idle timer state, compaction state, and running child subagents. An `activityChanged` event fires on execution, session, and compaction changes so the panel can refresh without polling.
+
 Two things to know:
 
 - The first request or two in a session cannot warn, because OpenCode has not reported token usage yet. The first request after a compaction cannot warn either.
