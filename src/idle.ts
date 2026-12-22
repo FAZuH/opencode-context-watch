@@ -325,18 +325,18 @@ function cancelTimer(member: IdleMember, sessionID: string): void {
 function armTimer(
 	member: IdleMember,
 	sessionID: string,
-	delayMs: number,
+	deadline: number,
 	armedAt: number,
 	minutes: number,
 ): void {
-	const deadline = Date.now() + Math.max(0, delayMs);
+	const delayMs = Math.max(0, deadline - Date.now());
 	const handle = setTimeout(
 		() => {
 			if (member.stopped) return;
 			const current = member.timers.get(sessionID);
 			if (!current || current.handle !== handle) return;
 			if (delayMs > MAX_TIMER_DELAY_MS) {
-				armTimer(member, sessionID, deadline - Date.now(), armedAt, minutes);
+				armTimer(member, sessionID, deadline, armedAt, minutes);
 				return;
 			}
 			member.timers.delete(sessionID);
@@ -350,7 +350,7 @@ function armTimer(
 				}
 			});
 		},
-		Math.min(Math.max(0, delayMs), MAX_TIMER_DELAY_MS),
+		Math.min(delayMs, MAX_TIMER_DELAY_MS),
 	);
 	handle.unref?.();
 	member.timers.set(sessionID, {
@@ -538,7 +538,7 @@ async function attemptIdleCompact(
 			armTimer(
 				member,
 				sessionID,
-				effectiveMs - (Date.now() - armedAt),
+				armedAt + effectiveMs,
 				armedAt,
 				effectiveMs / 60_000,
 			);
@@ -638,29 +638,32 @@ async function onExecutionEnded(
 	// Like warming: a turn still running when due is acted on as soon as it
 	// ends, unless it outlasted the cache.
 	if (now >= due && now >= sent + timing.lifetimeMs) return;
-	armTimer(member, sessionID, due - now, sent, timing.intervalMs / 60_000);
+	armTimer(member, sessionID, due, sent, timing.intervalMs / 60_000);
 }
 
-/** `undefined` when per-model timeouts apply and the model cannot be read. */
-async function timeoutMinutes(
-	member: IdleMember,
-	sessionID: string,
-): Promise<IdleCompactMinutes | undefined> {
-	const settings = member.getSettings();
-	if (!hasPerModelTimeouts(settings)) return settings.idleCompactMinutes;
-	const fetched = await fetchSession(member, sessionID);
-	if (!fetched || !idleModelKey(fetched.session.model)) return undefined;
-	return effectiveIdleMinutes(settings, fetched.session.model);
-}
-
-/** Drop timers that a settings change turned off, so no countdown outlives it. */
+/**
+ * Re-evaluate every armed timer against live settings. A per-model map with
+ * no resolvable session model leaves the timer to re-check at fire.
+ */
 async function onSettingsChanged(member: IdleMember): Promise<void> {
+	const settings = member.getSettings();
 	for (const [sessionID, entry] of [...member.timers]) {
-		const minutes = await timeoutMinutes(member, sessionID);
+		const fetched = await fetchSession(member, sessionID);
 		if (member.stopped) return;
-		if (minutes === 0 && member.timers.get(sessionID) === entry) {
+		if (member.timers.get(sessionID) !== entry) continue;
+		const timing = await idleTiming(member, settings, fetched?.session.model);
+		if (member.stopped) return;
+		if (member.timers.get(sessionID) !== entry) continue;
+		if (!timing) continue;
+		if (timing.intervalMs <= 0) {
 			cancelTimer(member, sessionID);
+			continue;
 		}
+		const minutes = timing.intervalMs / 60_000;
+		const deadline = entry.armedAt + timing.intervalMs;
+		if (entry.minutes === minutes && entry.deadline === deadline) continue;
+		clearTimeout(entry.handle);
+		armTimer(member, sessionID, deadline, entry.armedAt, minutes);
 	}
 }
 
