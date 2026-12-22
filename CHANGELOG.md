@@ -1,3 +1,10 @@
+## [1.0.9](https://github.com/FAZuH/opencode-context-watch/compare/v1.0.8...v1.0.9) (2026-12-22)
+
+
+### Features
+
+* **plugin:** time idle compaction from the last request, like warming ([ec4f846](https://github.com/FAZuH/opencode-context-watch/commit/ec4f846d1247c52c14ce43f3b78516fa911b975c))
+
 ## [1.0.8](https://github.com/FAZuH/opencode-context-watch/compare/v1.0.7...v1.0.8) (2026-12-22)
 
 
