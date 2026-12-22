@@ -207,6 +207,11 @@ log or a terminal run.
   the session's model record when the instance answering never ran the context
   hook. The report plugin's sidebar reads these; hosts without RPC registration
   keep the warning path unchanged.
+- The same RPC exposes the idle timer for countdown views:
+  `idleStatus({ sessionID })` returns `{ armed, minTokens }` plus, while armed,
+  `minutes`, `deadline` (epoch ms) and `remainingMs`; `idleChanged`
+  `{ sessionID, idle }` fires when a timer is armed, cancelled or fired.
+  Saving an idle timeout of `0` drops the affected armed timers.
 - `rearmPercent` and `rearmTokens` only limit how often the service log repeats
   the warning, never the warning itself.
 
