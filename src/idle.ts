@@ -28,6 +28,9 @@ const PREFIX = "[context-watch]";
 
 export const IDLE_COMPACT_MIN_TOKENS = 200_000;
 
+/** setTimeout holds 32 bits; a longer delay would fire after 1 ms. */
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
 interface IdleTimer {
 	handle: ReturnType<typeof setTimeout>;
 	armedAt: number;
@@ -268,11 +271,16 @@ function armTimer(
 	armedAt: number,
 	minutes: number,
 ): void {
+	const deadline = Date.now() + Math.max(0, delayMs);
 	const handle = setTimeout(
 		() => {
 			if (member.stopped) return;
 			const current = member.timers.get(sessionID);
 			if (!current || current.handle !== handle) return;
+			if (delayMs > MAX_TIMER_DELAY_MS) {
+				armTimer(member, sessionID, deadline - Date.now(), armedAt, minutes);
+				return;
+			}
 			member.timers.delete(sessionID);
 			notify(member, sessionID);
 			void attemptIdleCompact(member, sessionID, armedAt).catch((err) => {
@@ -284,14 +292,14 @@ function armTimer(
 				}
 			});
 		},
-		Math.max(0, delayMs),
+		Math.min(Math.max(0, delayMs), MAX_TIMER_DELAY_MS),
 	);
 	handle.unref?.();
 	member.timers.set(sessionID, {
 		handle,
 		armedAt,
 		minutes,
-		deadline: Date.now() + Math.max(0, delayMs),
+		deadline,
 	});
 	notify(member, sessionID);
 }
