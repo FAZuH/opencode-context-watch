@@ -1297,6 +1297,138 @@ describe("idle status for countdown views", () => {
 	});
 });
 
+describe("live settings changes re-evaluate armed timers", () => {
+	const OFF = { armed: false, minTokens: IDLE_COMPACT_MIN_TOKENS };
+
+	test("shortening the timeout moves the deadline in and fires at the new time", async () => {
+		const fake = await start({
+			rpc: true,
+			options: { idleCompactMinutes: 55 },
+			sessions: [withRecord("s1")],
+		});
+		await schedule(fake, "s1");
+		await fake.advance(2 * MINUTE);
+		await fake.writeSetting("idleCompactMinutes", 10);
+		expect(await fake.idleStatus("s1")).toMatchObject({
+			ok: true,
+			idle: {
+				armed: true,
+				minutes: 10,
+				deadline: BASE + 10 * MINUTE,
+				remainingMs: 8 * MINUTE,
+			},
+		});
+		expect(fake.idleEvents.at(-1)).toEqual({ sessionID: "s1", armed: true });
+		await fake.advance(8 * MINUTE - 1);
+		expect(fake.calls.compact).toEqual([]);
+		await fake.advance(1);
+		expect(compactedIds(fake)).toEqual(["s1"]);
+	});
+
+	test("raising the timeout moves the deadline from the original request and updates status at once", async () => {
+		const fake = await start({
+			rpc: true,
+			options: { idleCompactMinutes: 10 },
+			sessions: [withRecord("s1")],
+		});
+		await schedule(fake, "s1");
+		await fake.advance(2 * MINUTE);
+		await fake.writeSetting("idleCompactMinutes", 55);
+		expect(await fake.idleStatus("s1")).toMatchObject({
+			ok: true,
+			idle: {
+				armed: true,
+				minutes: 55,
+				deadline: BASE + 55 * MINUTE,
+				remainingMs: 53 * MINUTE,
+			},
+		});
+		await fake.advance(52 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+		await fake.advance(MINUTE);
+		expect(compactedIds(fake)).toEqual(["s1"]);
+	});
+
+	test("changing a per-model override re-evaluates only the matching armed timer", async () => {
+		const fake = await start({
+			rpc: true,
+			options: {
+				idleCompactMinutes: 10,
+				idleCompactByModel: { "acme/fast": 5 },
+			},
+			sessions: [
+				withRecord("fast", { model: FAST }),
+				withRecord("big", { model: BIG }),
+			],
+		});
+		await schedule(fake, "fast");
+		await schedule(fake, "big");
+		await fake.advance(MINUTE);
+		await fake.writeSetting("idleCompactByModel", { "acme/fast": 20 });
+		expect(await fake.idleStatus("fast")).toMatchObject({
+			ok: true,
+			idle: {
+				armed: true,
+				minutes: 20,
+				deadline: BASE + 20 * MINUTE,
+				remainingMs: 19 * MINUTE,
+			},
+		});
+		expect(await fake.idleStatus("big")).toMatchObject({
+			ok: true,
+			idle: {
+				armed: true,
+				minutes: 10,
+				deadline: BASE + 10 * MINUTE,
+				remainingMs: 9 * MINUTE,
+			},
+		});
+		await fake.advance(9 * MINUTE);
+		expect(compactedIds(fake)).toEqual(["big"]);
+		await fake.advance(10 * MINUTE);
+		expect(compactedIds(fake)).toEqual(["big", "fast"]);
+	});
+
+	test("setting the timeout to 0 cancels the armed timer at once", async () => {
+		const fake = await start({
+			rpc: true,
+			options: { idleCompactMinutes: 10 },
+			sessions: [withRecord("s1")],
+		});
+		await schedule(fake, "s1");
+		await fake.advance(2 * MINUTE);
+		await fake.writeSetting("idleCompactMinutes", 0);
+		expect(await fake.idleStatus("s1")).toEqual({ ok: true, idle: OFF });
+		expect(fake.idleEvents.at(-1)).toEqual({ sessionID: "s1", armed: false });
+		await fake.advance(10 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+	});
+
+	test("an unresolvable model with a per-model map leaves the armed timer unchanged", async () => {
+		const fake = await start({
+			rpc: true,
+			options: {
+				idleCompactMinutes: 5,
+				idleCompactByModel: {
+					"commandcode/deepseek/deepseek-v4.1-flash": 55,
+				},
+			},
+			sessions: [withRecord("s1", { model: DEEPSEEK })],
+		});
+		await schedule(fake, "s1");
+		recordOf(fake.records, "s1").model = undefined;
+		await fake.writeSetting("idleCompactMinutes", 30);
+		expect(await fake.idleStatus("s1")).toMatchObject({
+			ok: true,
+			idle: {
+				armed: true,
+				minutes: 55,
+				deadline: BASE + 55 * MINUTE,
+			},
+		});
+	});
+});
+
 describe("idle timer follows the prompt cache like session warming", () => {
 	const withTTL = (ttl: string): ModelInfo[] => [
 		{
