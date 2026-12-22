@@ -25,8 +25,9 @@
 > [ADR-005](docs/decisions/ADR-005-self-compact-tool.md),
 > [ADR-006](docs/decisions/ADR-006-compact-continue-prompt.md),
 > [ADR-007](docs/decisions/ADR-007-compact-model-override.md),
-> [ADR-008](docs/decisions/ADR-008-idle-auto-compact.md), and
-> [ADR-009](docs/decisions/ADR-009-compact-subagents.md).
+> [ADR-008](docs/decisions/ADR-008-idle-auto-compact.md),
+> [ADR-009](docs/decisions/ADR-009-compact-subagents.md), and
+> [ADR-010](docs/decisions/ADR-010-idle-timer-follows-warming.md).
 
 ## Installation
 
@@ -70,9 +71,15 @@ posts `continue` as a steer prompt after the summary. Set `options` in
 for live changes.
 
 A session whose latest turn ended with at least 200,000 tokens of context
-(`input + output + cache.read + cache.write`) and stays idle longer than
-`idleCompactMinutes` (default 5; override per model with
-`idleCompactByModel`) is compacted automatically. Timers live in memory only:
+(`input + output + cache.read + cache.write`) and then stays idle is compacted
+automatically, while its prompt cache is still warm. The wait counts from when
+the last model request was sent, like OpenCode's
+[session warming](https://opencode.ai/docs/warming/). `idleCompactMinutes`
+defaults to `"auto"`: 90% of the model's
+[`cache.ttl`](https://opencode.ai/docs/models#cache-lifetime), or 4 minutes when
+it has none. A number sets the wait in minutes, and `idleCompactByModel`
+overrides it per model. A turn still running when the wait is over compacts as
+soon as it ends, unless the cache has expired by then. Timers live in memory only:
 a restart or reload drops them, and historical sessions are never swept or
 compacted. Idle auto-compaction calls compaction only and never posts
 `continue`; it skips busy/archived sessions and skips subagent sessions unless
@@ -115,7 +122,7 @@ writes it atomically through a sibling temp file and rename, mode `0600`.
 | `sidebar` | `true` | Show the TUI sidebar section |
 | `compactModel` | `null` | Model ref `{ providerID, id, variant? }` to use for `compact_context` and idle auto-compaction, or `null` for no override; stored as an object or `null` |
 | `compactSubagents` | `false` | Allow threshold warnings and `compact_context` for subagent sessions (`parentID` non-empty); separate from `idleCompactSubagents`. Host threshold auto-compaction is outside plugin control |
-| `idleCompactMinutes` | `5` | Minutes a session may be idle before auto-compaction; `0` disables it |
+| `idleCompactMinutes` | `"auto"` | Minutes from the last model request to idle auto-compaction; `"auto"` follows the model's `cache.ttl`; `0` disables it |
 | `idleCompactByModel` | `{}` | Map `"providerID/modelID"` to minutes overriding the default for that model; `0` disables it there. Keys are trimmed and split on the first `/` |
 | `idleCompactSubagents` | `false` | Also compact subagent sessions (`parentID` non-empty) on idle when `true` |
 
@@ -175,7 +182,13 @@ log or a terminal run.
   ends (`session.execution.succeeded`, `.failed`, or `.interrupted`) with at
   least 200,000 tokens and an effective idle timeout above zero, it arms one
   in-memory timer using `idleCompactByModel` for the session model or
-  `idleCompactMinutes`. If `idleCompactByModel` has overrides and the session
+  `idleCompactMinutes`. The deadline is the latest context hook's time plus
+  that interval, and an instance whose hook saw no request arms nothing (other
+  locations' instances receive the same events); `"auto"` is 90% of the model's
+  `cache.ttl` from `ctx.model.list()`, else 4 minutes. If the turn ends past
+  the deadline and past the cache lifetime (`cache.ttl`, else the larger of 5
+  minutes and the interval), no timer is armed. A running child session or
+  background shell does not defer it. If `idleCompactByModel` has overrides and the session
   model cannot be resolved (missing/failing `session.get` or no model), it
   skips scheduling/firing instead of assuming the global timeout; an empty map
   uses the global timeout independent of model. Timers are never persisted and no `session.list` sweep

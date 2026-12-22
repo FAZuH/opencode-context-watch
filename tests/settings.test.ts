@@ -211,7 +211,7 @@ describe("readSettings", () => {
 	});
 
 	test("idle settings layer stored values over options over defaults", () => {
-		expect(readSettings(undefined).idleCompactMinutes).toBe(5);
+		expect(readSettings(undefined).idleCompactMinutes).toBe("auto");
 		expect(readSettings(undefined).idleCompactByModel).toEqual({});
 		expect(readSettings(undefined).idleCompactSubagents).toBe(false);
 		expect(
@@ -516,6 +516,11 @@ describe("validateSetting", () => {
 			key: "idleCompactMinutes",
 			value: 0,
 		});
+		expect(validateSetting("idleCompactMinutes", "auto")).toEqual({
+			ok: true,
+			key: "idleCompactMinutes",
+			value: "auto",
+		});
 		expect(validateSetting("idleCompactMinutes", 2.5)).toEqual({
 			ok: true,
 			key: "idleCompactMinutes",
@@ -541,7 +546,8 @@ describe("validateSetting", () => {
 	test("idle settings reject malformed values with stable errors", () => {
 		const minutesError: SettingValidation = {
 			ok: false,
-			error: "idleCompactMinutes must be a number greater than or equal to 0",
+			error:
+				'idleCompactMinutes must be "auto" or a number greater than or equal to 0',
 		};
 		for (const value of [
 			-1,

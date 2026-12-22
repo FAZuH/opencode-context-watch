@@ -20,7 +20,9 @@ describe("RPC contract", () => {
 
 	test("getSettings schema declares idle compaction settings and requires them", () => {
 		const output = Contract.methods.getSettings.output;
-		expect(output.properties.idleCompactMinutes).toEqual({ type: "number" });
+		expect(output.properties.idleCompactMinutes).toEqual({
+			anyOf: [{ type: "number" }, { type: "string", enum: ["auto"] }],
+		});
 		expect(output.properties.idleCompactByModel).toEqual({
 			type: "object",
 			additionalProperties: { type: "number" },
@@ -39,9 +41,9 @@ describe("RPC contract", () => {
 			Contract.methods.getSettings.output,
 		);
 		expect(schema.properties.settings.properties.compactModel).toBeDefined();
-		expect(schema.properties.settings.properties.idleCompactMinutes).toEqual({
-			type: "number",
-		});
+		expect(schema.properties.settings.properties.idleCompactMinutes).toBe(
+			Contract.methods.getSettings.output.properties.idleCompactMinutes,
+		);
 		expect(schema.properties.settings.properties.idleCompactByModel).toEqual({
 			type: "object",
 			additionalProperties: { type: "number" },

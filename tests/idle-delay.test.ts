@@ -41,6 +41,7 @@ async function compactionTime(minutes: number): Promise<number | undefined> {
 				idleCompactMinutes: minutes,
 			}),
 		});
+		idle.onRequest("s");
 		idle.onStepEnded("s", { input: 200_000 });
 		await idle.onExecutionEnded("s");
 		for (let fires = 0; next && fires < 1000; fires++) {
