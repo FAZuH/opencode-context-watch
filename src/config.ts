@@ -10,6 +10,8 @@ import type { ModelRef } from "./types";
 
 export type CompactModel = ModelRef | null;
 export type IdleCompactByModel = Record<string, number>;
+/** Minutes, or `"auto"` to follow the model's prompt-cache lifetime. */
+export type IdleCompactMinutes = number | "auto";
 
 export interface ContextWatchOptions {
 	warnPercent?: number | null;
@@ -20,7 +22,7 @@ export interface ContextWatchOptions {
 	verbose?: boolean;
 	message?: string;
 	compactModel?: CompactModel;
-	idleCompactMinutes?: number;
+	idleCompactMinutes?: IdleCompactMinutes;
 	idleCompactByModel?: IdleCompactByModel;
 	idleCompactSubagents?: boolean;
 	compactSubagents?: boolean;
@@ -42,7 +44,7 @@ export const DEFAULTS: Required<ContextWatchOptions> = {
 1. Persist only what your workflow requires: scratch space, memory, or task notes. Do not create a git commit unless the task asks for one.
 2. Call the compact_context tool to compact and continue.`,
 	compactModel: null,
-	idleCompactMinutes: 5,
+	idleCompactMinutes: "auto",
 	idleCompactByModel: {},
 	idleCompactSubagents: false,
 	compactSubagents: false,
@@ -190,11 +192,14 @@ export function resolveOptions(raw: unknown): {
 	const warnTokens = numOrNull("warnTokens", "a positive number", (n) => n > 0);
 	const rearmPercent = num("rearmPercent", "a positive number", (n) => n > 0);
 	const rearmTokens = num("rearmTokens", "a positive number", (n) => n > 0);
-	const idleCompactMinutes = num(
-		"idleCompactMinutes",
-		"a number greater than or equal to 0",
-		(n) => n >= 0,
-	);
+	const idleCompactMinutes: IdleCompactMinutes =
+		conf.idleCompactMinutes === "auto"
+			? "auto"
+			: num(
+					"idleCompactMinutes",
+					'"auto" or a number greater than or equal to 0',
+					(n) => n >= 0,
+				);
 
 	const windowValue = conf.windowTokens;
 	let windowTokens: number | null = DEFAULTS.windowTokens;

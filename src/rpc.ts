@@ -22,7 +22,9 @@ const SETTINGS_SCHEMA = {
 			required: ["providerID", "id"],
 			additionalProperties: false,
 		},
-		idleCompactMinutes: { type: "number" },
+		idleCompactMinutes: {
+			anyOf: [{ type: "number" }, { type: "string", enum: ["auto"] }],
+		},
 		idleCompactByModel: {
 			type: "object",
 			additionalProperties: { type: "number" },

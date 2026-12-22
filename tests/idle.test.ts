@@ -376,11 +376,15 @@ const recordOf = (
 };
 
 const schedule = async (
-	fake: { emit: (event: PluginEvent) => Promise<void> },
+	fake: {
+		emit: (event: PluginEvent) => Promise<void>;
+		context: (sessionID: string) => Promise<unknown>;
+	},
 	sessionID: string,
 	tokens: unknown = highTokens(),
 	eventType = "session.execution.succeeded",
 ) => {
+	await fake.context(sessionID);
 	await fake.emit(stepEnded(sessionID, tokens));
 	await fake.emit(sessionEvent(eventType, sessionID));
 };
@@ -482,6 +486,15 @@ describe("idle auto-compaction", () => {
 			type: "session.step.ended",
 			data: { sessionID: "missing-tokens" },
 		});
+		for (const id of [
+			"high-succeeded",
+			"high-failed",
+			"high-interrupted",
+			"low-succeeded",
+			"missing-tokens",
+		]) {
+			await fake.context(id);
+		}
 		await fake.emit(
 			sessionEvent("session.execution.succeeded", "high-succeeded"),
 		);
@@ -524,6 +537,8 @@ describe("idle auto-compaction", () => {
 				cache: { read: 30_000, write: 10_000 },
 			}),
 		);
+		await fake.context("reasoning-only");
+		await fake.context("exact-cache");
 		await fake.emit(
 			sessionEvent("session.execution.succeeded", "reasoning-only"),
 		);
@@ -1049,6 +1064,7 @@ describe("idle auto-compaction", () => {
 					.some((message) => message.includes("idle session lookup failed")),
 			).toBe(true);
 
+			await fake.context("s1");
 			await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
 			await fake.advance(54 * MINUTE);
 			expect(fake.calls.compact).toEqual([]);
@@ -1088,8 +1104,10 @@ describe("idle auto-compaction", () => {
 			sessions: [withRecord("s1", { model: undefined })],
 			getFailure: () => (failGet ? new Error("get boom") : undefined),
 		});
+		// The turn-end lookup for the model's cache TTL fails; the timer still arms.
+		const error = spyOn(console, "error").mockImplementation(() => {});
 		await schedule(fake, "s1");
-		expect(fake.calls.get).toBe(0);
+		error.mockRestore();
 		failGet = false;
 		await fake.advance(5 * MINUTE);
 		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
@@ -1116,6 +1134,7 @@ describe("idle auto-compaction", () => {
 			expect(fake.calls.compact).toEqual([]);
 			failAtFire = false;
 
+			await fake.context("s1");
 			await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
 			await fake.advance(55 * MINUTE);
 			expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
@@ -1140,6 +1159,7 @@ describe("idle auto-compaction", () => {
 		expect(fake.calls.compact).toEqual([]);
 
 		recordOf(fake.records, "s1").model = DEEPSEEK;
+		await fake.context("s1");
 		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
 		await fake.advance(55 * MINUTE);
 		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
@@ -1213,9 +1233,9 @@ describe("idle status for countdown views", () => {
 			idle: {
 				armed: true,
 				minTokens: IDLE_COMPACT_MIN_TOKENS,
-				minutes: 5,
-				deadline: BASE + 5 * MINUTE,
-				remainingMs: 3 * MINUTE,
+				minutes: 4,
+				deadline: BASE + 4 * MINUTE,
+				remainingMs: 2 * MINUTE,
 			},
 		});
 		await fake.emit(sessionEvent("session.execution.started", "s1"));
@@ -1274,5 +1294,135 @@ describe("idle status for countdown views", () => {
 	test("rejects an empty session ID", async () => {
 		const fake = await start({ rpc: true });
 		expect(await fake.idleStatus("")).toEqual({ ok: false });
+	});
+});
+
+describe("idle timer follows the prompt cache like session warming", () => {
+	const withTTL = (ttl: string): ModelInfo[] => [
+		{
+			id: "big",
+			providerID: "acme",
+			limit: { context: 1_000_000 },
+			settings: { cache: { ttl } },
+		},
+	];
+	/** A turn whose last request was sent `elapsed` before it ended. */
+	const turn = async (
+		fake: Awaited<ReturnType<typeof start>>,
+		elapsed: number,
+		sessionID = "s1",
+	) => {
+		await fake.context(sessionID);
+		// Advancing by 0 still moves bun's fake clock 1 ms.
+		if (elapsed > 0) await fake.advance(elapsed);
+		await fake.emit(stepEnded(sessionID, highTokens()));
+		await fake.emit(sessionEvent("session.execution.succeeded", sessionID));
+	};
+	const armed = async (fix: Fix = {}) =>
+		start({ rpc: true, sessions: [withRecord("s1")], ...fix });
+	const deadline = async (fake: Awaited<ReturnType<typeof start>>) => {
+		const status = (await fake.idleStatus("s1")) as {
+			idle: { deadline?: number };
+		};
+		return status.idle.deadline;
+	};
+
+	test("counts from when the request was sent, not from the turn end", async () => {
+		const fake = await armed({ options: { idleCompactMinutes: 5 } });
+		await turn(fake, 3 * MINUTE);
+		expect(await deadline(fake)).toBe(BASE + 5 * MINUTE);
+		await fake.advance(2 * MINUTE);
+		expect(compactedIds(fake)).toEqual(["s1"]);
+	});
+
+	test("each new request restarts the interval", async () => {
+		const fake = await armed();
+		await fake.context("s1");
+		await fake.advance(3 * MINUTE);
+		await turn(fake, MINUTE);
+		expect(await deadline(fake)).toBe(BASE + 7 * MINUTE);
+	});
+
+	test.each([
+		["1h", 54 * MINUTE],
+		["5m", 4.5 * MINUTE],
+		["90s", 81_000],
+		["not-a-ttl", 4 * MINUTE],
+	])("auto with cache.ttl %s waits %i ms", async (ttl, wait) => {
+		const fake = await armed({ models: withTTL(ttl) });
+		await turn(fake, 0);
+		expect(await deadline(fake)).toBe(BASE + wait);
+		await fake.advance(wait - 1);
+		expect(compactedIds(fake)).toEqual([]);
+		await fake.advance(1);
+		expect(compactedIds(fake)).toEqual(["s1"]);
+	});
+
+	test("an explicit number wins over the model's cache.ttl", async () => {
+		const fake = await armed({
+			models: withTTL("1h"),
+			options: {
+				idleCompactMinutes: "auto",
+				idleCompactByModel: { "acme/big": 10 },
+			},
+		});
+		await turn(fake, 0);
+		expect(await deadline(fake)).toBe(BASE + 10 * MINUTE);
+	});
+
+	test("a turn that ends past the due time but inside the cache lifetime compacts at once", async () => {
+		const fake = await armed();
+		await turn(fake, 4.5 * MINUTE);
+		await fake.advance(0);
+		expect(compactedIds(fake)).toEqual(["s1"]);
+	});
+
+	test("a turn that outlasts the cache lifetime does not compact", async () => {
+		const fake = await armed();
+		await turn(fake, 5 * MINUTE);
+		await fake.advance(60 * MINUTE);
+		expect(compactedIds(fake)).toEqual([]);
+	});
+
+	test("an interval longer than the model's cache.ttl still arms before it is due", async () => {
+		const fake = await armed({
+			models: withTTL("5m"),
+			options: { idleCompactMinutes: 10 },
+		});
+		await turn(fake, 6 * MINUTE);
+		expect(await deadline(fake)).toBe(BASE + 10 * MINUTE);
+	});
+
+	test("an unavailable model list falls back to the 4 minute interval", async () => {
+		const fake = await armed();
+		fake.ctx.model.list = async () => {
+			throw new Error("list boom");
+		};
+		await turn(fake, 0);
+		expect(await deadline(fake)).toBe(BASE + 4 * MINUTE);
+	});
+
+	test("an instance that never saw the request arms nothing", async () => {
+		// Another location's instance receives the events but not the hook.
+		const fake = await armed();
+		await fake.emit(stepEnded("s1", highTokens()));
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		await fake.advance(60 * MINUTE);
+		expect(compactedIds(fake)).toEqual([]);
+	});
+
+	test("a running child session does not block compacting its parent", async () => {
+		const fake = await start({
+			sessions: [
+				withRecord("parent"),
+				withRecord("child", { parentID: "parent" }),
+			],
+		});
+		await turn(fake, 0, "parent");
+		recordOf(fake.records, "child").time = { busy: BASE };
+		await fake.context("child");
+		await fake.emit(stepEnded("child", highTokens()));
+		await fake.advance(4 * MINUTE);
+		expect(compactedIds(fake)).toEqual(["parent"]);
 	});
 });

@@ -2,9 +2,11 @@
  * Idle auto-compaction — the idle-period domain.
  *
  * Keeps each session's latest completed-step context size and arms one
- * in-memory timer when a turn ends above the minimum-token threshold. Timers
- * are never persisted or rebuilt from history: reload/cleanup drops them, and
- * only a later turn end re-arms compaction.
+ * in-memory timer when a turn ends above the minimum-token threshold. The
+ * timer follows OpenCode's session warming (`plugin/warming.ts`): it counts
+ * from when the latest model request was sent, since that is when the prompt
+ * cache lifetime starts. Timers are never persisted or rebuilt from history:
+ * reload/cleanup drops them, and only a later turn end re-arms compaction.
  */
 
 import {
@@ -14,6 +16,7 @@ import {
 	restoreModel,
 	sameModelRef,
 } from "./compact";
+import type { IdleCompactMinutes } from "./config";
 import type { ContextWatchSettings } from "./settings";
 import { sessionParentID } from "./subagent";
 import type {
@@ -30,6 +33,18 @@ export const IDLE_COMPACT_MIN_TOKENS = 200_000;
 
 /** setTimeout holds 32 bits; a longer delay would fire after 1 ms. */
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+/** OpenCode warming's values for a model without `cache.ttl`. */
+const AUTO_FALLBACK_MS = 4 * 60_000;
+const CACHE_TTL_FALLBACK_MS = 5 * 60_000;
+const TTL_UNIT_MS = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 };
+
+interface IdleTiming {
+	/** Time from the last request to compaction; 0 disables it. */
+	intervalMs: number;
+	/** How long the provider keeps the prompt cache after that request. */
+	lifetimeMs: number;
+}
 
 interface IdleTimer {
 	handle: ReturnType<typeof setTimeout>;
@@ -57,6 +72,8 @@ interface IdleMember {
 	getSettings: () => ContextWatchSettings;
 	context: Map<string, number>;
 	timers: Map<string, IdleTimer>;
+	/** When each session's latest model request was sent. */
+	sent: Map<string, number>;
 	firing: Set<string>;
 	epochs: Map<string, number>;
 	warnedCompactUnsupported: boolean;
@@ -189,12 +206,53 @@ export function effectiveIdleMinutes(
 		"idleCompactMinutes" | "idleCompactByModel"
 	>,
 	model: { providerID?: unknown; id?: unknown } | undefined,
-): number {
+): IdleCompactMinutes {
 	const key = idleModelKey(model);
 	if (key !== undefined && Object.hasOwn(settings.idleCompactByModel, key)) {
 		return settings.idleCompactByModel[key] ?? 0;
 	}
 	return settings.idleCompactMinutes;
+}
+
+function parseTTL(ttl: unknown): number | undefined {
+	const match =
+		typeof ttl === "string" ? ttl.match(/^([\d.]+)(ms|s|m|h|d)$/) : null;
+	if (!match) return undefined;
+	const value = Number(match[1]) * TTL_UNIT_MS[match[2] as "ms"];
+	return Number.isFinite(value) ? value : undefined;
+}
+
+/** Read per use, as warming does, so a config change applies at once. */
+async function cacheTTL(
+	member: IdleMember,
+	model: SessionInfo["model"],
+): Promise<number | undefined> {
+	const key = idleModelKey(model);
+	if (key === undefined) return undefined;
+	try {
+		const list = await member.ctx.model.list();
+		const info = list.data?.find((entry) => idleModelKey(entry) === key);
+		return parseTTL(info?.settings?.cache?.ttl);
+	} catch {
+		return undefined;
+	}
+}
+
+/** `undefined` when per-model timeouts apply and the model cannot be read. */
+async function idleTiming(
+	member: IdleMember,
+	settings: ContextWatchSettings,
+	model: SessionInfo["model"],
+): Promise<IdleTiming | undefined> {
+	if (hasPerModelTimeouts(settings) && !idleModelKey(model)) return undefined;
+	const minutes = effectiveIdleMinutes(settings, model);
+	const ttl = await cacheTTL(member, model);
+	const auto = ttl === undefined ? AUTO_FALLBACK_MS : ttl * 0.9;
+	const intervalMs = minutes === "auto" ? auto : minutes * 60_000;
+	return {
+		intervalMs,
+		lifetimeMs: ttl ?? Math.max(CACHE_TTL_FALLBACK_MS, intervalMs),
+	};
 }
 
 export function isBusyStatus(status: unknown): boolean {
@@ -306,6 +364,7 @@ function armTimer(
 
 function clearSession(member: IdleMember, sessionID: string): void {
 	cancelTimer(member, sessionID);
+	member.sent.delete(sessionID);
 	member.context.delete(sessionID);
 	bumpEpoch(member, sessionID);
 }
@@ -471,10 +530,9 @@ async function attemptIdleCompact(
 		const { session, parentID } = fetched;
 		if (isSessionBusyOrArchived(session)) return;
 		if (parentID && !settings.idleCompactSubagents) return;
-		if (hasPerModelTimeouts(settings) && !idleModelKey(session.model)) return;
-		const minutes = effectiveIdleMinutes(settings, session.model);
-		if (!(minutes > 0)) return;
-		const effectiveMs = minutes * 60_000;
+		const timing = await idleTiming(member, settings, session.model);
+		if (aborted() || !timing || !(timing.intervalMs > 0)) return;
+		const effectiveMs = timing.intervalMs;
 		if (armedAt !== undefined && Date.now() - armedAt < effectiveMs) {
 			if (aborted()) return;
 			armTimer(
@@ -482,7 +540,7 @@ async function attemptIdleCompact(
 				sessionID,
 				effectiveMs - (Date.now() - armedAt),
 				armedAt,
-				minutes,
+				effectiveMs / 60_000,
 			);
 			return;
 		}
@@ -538,6 +596,12 @@ function onActivity(member: IdleMember, sessionID: string): void {
 	bumpEpoch(member, sessionID);
 }
 
+function onRequest(member: IdleMember, sessionID: string): void {
+	if (member.stopped || !sessionID) return;
+	member.sent.set(sessionID, Date.now());
+	onActivity(member, sessionID);
+}
+
 async function onExecutionEnded(
 	member: IdleMember,
 	sessionID: string,
@@ -554,24 +618,34 @@ async function onExecutionEnded(
 	) {
 		return;
 	}
-	const minutes = await timeoutMinutes(member, sessionID);
-	if (minutes === undefined || aborted()) return;
-	if (!(minutes > 0)) return;
+	// Every location's instance receives this event, but only the one whose hook
+	// saw the request knows when it was sent. The others arm nothing.
+	const sent = member.sent.get(sessionID);
+	if (sent === undefined) return;
+	const settings = member.getSettings();
+	const fetched = await fetchSession(member, sessionID);
 	if (aborted()) return;
+	const timing = await idleTiming(member, settings, fetched?.session.model);
+	if (aborted() || !timing || !(timing.intervalMs > 0)) return;
 	if (
 		(member.context.get(sessionID) ?? 0) < IDLE_COMPACT_MIN_TOKENS ||
 		member.compacting.has(sessionID)
 	) {
 		return;
 	}
-	armTimer(member, sessionID, minutes * 60_000, Date.now(), minutes);
+	const now = Date.now();
+	const due = sent + timing.intervalMs;
+	// Like warming: a turn still running when due is acted on as soon as it
+	// ends, unless it outlasted the cache.
+	if (now >= due && now >= sent + timing.lifetimeMs) return;
+	armTimer(member, sessionID, due - now, sent, timing.intervalMs / 60_000);
 }
 
 /** `undefined` when per-model timeouts apply and the model cannot be read. */
 async function timeoutMinutes(
 	member: IdleMember,
 	sessionID: string,
-): Promise<number | undefined> {
+): Promise<IdleCompactMinutes | undefined> {
 	const settings = member.getSettings();
 	if (!hasPerModelTimeouts(settings)) return settings.idleCompactMinutes;
 	const fetched = await fetchSession(member, sessionID);
@@ -613,6 +687,7 @@ async function cleanup(member: IdleMember): Promise<void> {
 		cancelTimer(member, sessionID);
 	}
 	member.context.clear();
+	member.sent.clear();
 	member.compactAttempting.clear();
 	member.firing.clear();
 	member.epochs.clear();
@@ -632,6 +707,8 @@ export interface IdleAutoCompact {
 	status(sessionID: string): IdleStatus;
 	onSettingsChanged(): Promise<void>;
 	onStepEnded(sessionID: string, tokens: StepTokens | undefined): void;
+	/** A model request is about to be sent. */
+	onRequest(sessionID: string): void;
 	onActivity(sessionID: string): void;
 	onExecutionEnded(sessionID: string): Promise<void>;
 	onCompactionStarted(sessionID: string): void;
@@ -652,6 +729,7 @@ export async function startIdleAutoCompact(
 		getSettings: options.getSettings,
 		context: new Map(),
 		timers: new Map(),
+		sent: new Map(),
 		firing: new Set(),
 		epochs: new Map(),
 		warnedCompactUnsupported: false,
@@ -662,6 +740,7 @@ export async function startIdleAutoCompact(
 		status: (sessionID) => statusOf(member, sessionID),
 		onSettingsChanged: () => onSettingsChanged(member),
 		onStepEnded: (sessionID, tokens) => onStepEnded(member, sessionID, tokens),
+		onRequest: (sessionID) => onRequest(member, sessionID),
 		onActivity: (sessionID) => onActivity(member, sessionID),
 		onExecutionEnded: (sessionID) => onExecutionEnded(member, sessionID),
 		onCompactionStarted: (sessionID) => onCompactionStarted(member, sessionID),
