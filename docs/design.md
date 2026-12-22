@@ -51,6 +51,10 @@ session commands are optional in the structural types: a host without them
 still loads the plugin, and the tool reports a short failure result when called
 or falls back to the no-override flow without switching models.
 
+The plugin has no runtime dependency on `@opencode/*` or `@opencode-ai/*`.
+The V2 context members above are declared structurally in `src/types.ts`;
+widen them only from a live probe, never from a package type.
+
 ## Architecture
 
 ```
@@ -372,7 +376,7 @@ stable error without writing for an invalid key or value.
 | `message` | default template | Injection template; placeholders `{usage}` `{percent}` `{tokens}` `{window}`. |
 | `sidebar` | `true` | Show the TUI sidebar section. |
 | `compactModel` | `null` | Model ref `{ providerID, id, variant? }` for manual `compact_context` and idle auto-compaction; `null` disables model switching. |
-| `idleCompactMinutes` | `5` | Minutes idle before auto-compaction; `0` disables. |
+| `idleCompactMinutes` | `"auto"` | Minutes from the last request before idle auto-compaction; `"auto"` is 90% of the model `cache.ttl`, else 4 minutes; `0` disables. |
 | `idleCompactByModel` | `{}` | Map `"providerID/id"` to minutes overriding the default; `0` disables that model. Keys are trimmed and split on the first `/`. |
 | `idleCompactSubagents` | `false` | Allow idle auto-compaction of subagent sessions (`parentID` non-empty). |
 | `compactSubagents` | `false` | Allow threshold warnings and `compact_context` for subagent sessions; separate from idle auto-compaction. Host auto-compaction is outside plugin control. |
@@ -433,6 +437,11 @@ idle timers, execution-end scheduling at the 200k threshold, reasoning
 exclusion, compaction-step ignoring, memory-only cleanup/no sweep/no storage,
 activity cancellation, per-model and zero timeouts, subagent gate and live
 toggle, failed-compaction no-retry, and the no-continue compact-model path.
+
+`dev.sh` is synced from `~/Projects/project-ops` (the `typescript` module).
+Never hand-edit or delete it here. Change it centrally and run
+`./sync.sh push typescript opencode-context-watch`.
+
 `tests/subagent.test.ts` covers parentID detection and lookup caching;
 `tests/plugin.test.ts` covers `compactSubagents` warning and tool gates, live
 toggling, fallback, and cache clearing on deletion. A two-turn live run should
