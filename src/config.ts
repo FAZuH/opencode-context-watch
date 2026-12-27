@@ -41,8 +41,8 @@ export const DEFAULTS: Required<ContextWatchOptions> = {
 	rearmPercent: 5,
 	rearmTokens: 5_000,
 	verbose: false,
-	message: `[context-watch] Context {usage} is above this session's threshold.
-1. Persist only what your workflow requires: scratch space, memory, or task notes. Do not create a git commit unless the task asks for one.
+	message: `[context-watch] Context is above this session's custom threshold set by the user.
+1. Persist only what your workflow requires: scratch space, memory, or task notes.
 2. Call the compact_context tool to compact and continue.`,
 	compactModel: null,
 	idleCompactMinutes: "auto",

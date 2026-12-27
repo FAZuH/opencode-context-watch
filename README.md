@@ -38,8 +38,8 @@ Add it to `opencode.json`:
 There is no command to run. When a session's context passes a warning threshold, the plugin adds a note to the agent's next request:
 
 ```
-[context-watch] Context 78% (102,400/128,000 tokens) is above this session's threshold.
-1. Persist only what your workflow requires: scratch space, memory, or task notes. Do not create a git commit unless the task asks for one.
+[context-watch] Context is above this session's custom threshold set by the user.
+1. Persist only what your workflow requires: scratch space, memory, or task notes.
 2. Call the compact_context tool to compact and continue.
 ```
 
