@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { DEFAULTS } from "../src/config";
 import plugin from "../src/index";
 import {
 	DEFAULT_SETTINGS,
@@ -326,7 +327,7 @@ describe("plugin setup", () => {
 		});
 		await fake.emit(stepEnded("s1", { input: 90_000, output: 0 }));
 		const messages = await fake.request({ sessionID: "s1" });
-		expect(injectedText(messages)).toContain("90% (90,000/100,000 tokens)");
+		expect(injectedText(messages)).toBe(DEFAULTS.message);
 	});
 
 	test("does not warn before any step has completed", async () => {
@@ -462,16 +463,14 @@ describe("plugin setup", () => {
 		expect(await fake.request({ sessionID: "s1" })).toEqual([]);
 	});
 
-	test("the default message renders tokens alone without a window", async () => {
+	test("the default message is injected without a window", async () => {
 		const fake = await start({
 			options: { warnPercent: null, warnTokens: 1_000 },
 			models: [],
 		});
 		await fake.emit(stepEnded("s1", { input: 2_000 }));
 		const text = injectedText(await fake.request({ sessionID: "s1" }));
-		expect(text).toContain("2,000 tokens");
-		expect(text).not.toContain("unknown");
-		expect(text).not.toContain("0%");
+		expect(text).toBe(DEFAULTS.message);
 	});
 
 	test("warns on every above-threshold request but logs only on a rearm rise", async () => {
@@ -620,7 +619,7 @@ describe("subagent threshold behavior", () => {
 		});
 		await fake.emit(stepEnded("root-1", { input: 60_000 }));
 		const messages = await fake.request({ sessionID: "root-1" });
-		expect(injectedText(messages)).toContain("60%");
+		expect(injectedText(messages)).toBe(DEFAULTS.message);
 		const tool = fake.toolDefinition() as ToolDefinition;
 		const result = await tool.execute({}, { sessionID: "root-1" });
 		expect(fake.calls().compact).toEqual([{ sessionID: "root-1" }]);
@@ -668,7 +667,7 @@ describe("subagent threshold behavior", () => {
 		});
 		await fake.emit(stepEnded("sub", { input: 60_000 }));
 		const messages = await fake.request({ sessionID: "sub" });
-		expect(injectedText(messages)).toContain("60%");
+		expect(injectedText(messages)).toBe(DEFAULTS.message);
 
 		const tool = fake.toolDefinition() as ToolDefinition;
 		const result = await tool.execute({}, { sessionID: "sub" });
