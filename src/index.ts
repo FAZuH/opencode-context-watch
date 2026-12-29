@@ -137,11 +137,14 @@ export default {
 		const statusOf = async (sessionID: string) => {
 			const settings = readSettings(ctx.options);
 			const window = await windowOf(sessionID, settings);
+			const bands = settings.thresholdCompact
+				? settings
+				: { ...settings, warnPercent: null, warnTokens: null };
 			return contextStatus(
 				sessionID,
 				usage.get(sessionID),
 				window,
-				settings,
+				bands,
 				compacting.has(sessionID),
 			);
 		};
@@ -590,6 +593,7 @@ export default {
 				}
 				const tokens = usageTotal(usage.get(event.sessionID));
 				if (tokens === undefined) return;
+				if (!settings.thresholdCompact) return;
 				if (!settings.compactSubagents) {
 					const subagent = await subagents.isSubagent(event.sessionID);
 					if (compacting.has(event.sessionID)) return;

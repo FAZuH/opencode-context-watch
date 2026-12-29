@@ -27,6 +27,7 @@ export interface ContextWatchOptions {
 	idleCompactByModel?: IdleCompactByModel;
 	idleCompactSubagents?: boolean;
 	compactSubagents?: boolean;
+	thresholdCompact?: boolean;
 }
 
 export interface ConfigProblem {
@@ -50,6 +51,7 @@ export const DEFAULTS: Required<ContextWatchOptions> = {
 	idleCompactByModel: {},
 	idleCompactSubagents: false,
 	compactSubagents: false,
+	thresholdCompact: true,
 };
 
 export const COMPACT_MODEL_EXPECTED =
@@ -279,6 +281,18 @@ export function resolveOptions(raw: unknown): {
 		}
 	}
 
+	let thresholdCompact = DEFAULTS.thresholdCompact;
+	if (conf.thresholdCompact !== undefined) {
+		if (typeof conf.thresholdCompact === "boolean") {
+			thresholdCompact = conf.thresholdCompact;
+		} else {
+			problems.push({
+				key: "thresholdCompact",
+				message: `must be a boolean (got ${JSON.stringify(conf.thresholdCompact)})`,
+			});
+		}
+	}
+
 	let compactModel: CompactModel = DEFAULTS.compactModel;
 	if (conf.compactModel !== undefined) {
 		const parsed = parseCompactModel(conf.compactModel);
@@ -325,6 +339,7 @@ export function resolveOptions(raw: unknown): {
 			idleCompactByModel,
 			idleCompactSubagents,
 			compactSubagents,
+			thresholdCompact,
 		},
 		problems,
 	};

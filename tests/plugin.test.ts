@@ -707,6 +707,34 @@ describe("subagent threshold behavior", () => {
 		expect(await fake.request({ sessionID: "sub" })).toEqual([]);
 	});
 
+	test("thresholdCompact false skips warnings and disables compact_context", async () => {
+		const fake = await start({
+			options: { warnPercent: 0.5, thresholdCompact: false },
+			models: MODELS,
+			tool: true,
+			rpc: true,
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		await fake.request({ sessionID: "root" });
+		await fake.emit(stepEnded("root", { input: 60_000 }));
+		expect(await fake.request({ sessionID: "root" })).toEqual([]);
+		const tool = fake.toolDefinition() as ToolDefinition;
+		const disabled = await tool.execute({}, { sessionID: "root" });
+		expect(disabled.content).toContain("threshold compaction is off");
+		expect(fake.calls().compact).toEqual([]);
+		expect(fake.calls().prompt).toEqual([]);
+		const status = await fake.status("root");
+		expect(status.status?.warnPercent).toBeNull();
+		expect(status.status?.warnTokens).toBeNull();
+		expect(status.status?.over).toBe(false);
+
+		writeSetting("thresholdCompact", true);
+		expect(await fake.request({ sessionID: "root" })).toHaveLength(1);
+		const allowed = await tool.execute({}, { sessionID: "root" });
+		expect(allowed.content).toContain("Compaction requested");
+		expect(fake.calls().compact).toEqual([{ sessionID: "root" }]);
+	});
+
 	test("a missing or failing session.get falls back to root behavior", async () => {
 		const noGet = await start({
 			options: OPTIONS,
@@ -954,6 +982,18 @@ describe("settings RPC and live settings", () => {
 				data: { settings: { ...DEFAULT_SETTINGS, sidebar: false } },
 			},
 		]);
+	});
+
+	test("getSettings and setSetting expose thresholdCompact across a reopen", async () => {
+		const fake = await start({ models: MODELS, rpc: true });
+		expect((await fake.getSettings()).thresholdCompact).toBe(true);
+		expect(
+			await fake.setSetting({ key: "thresholdCompact", value: false }),
+		).toEqual({ ok: true });
+		expect((await fake.getSettings()).thresholdCompact).toBe(false);
+
+		const reopened = await start({ models: MODELS, rpc: true });
+		expect((await reopened.getSettings()).thresholdCompact).toBe(false);
 	});
 
 	test("getSettings and setSetting expose idleCompactMinTokens", async () => {

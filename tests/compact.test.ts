@@ -508,6 +508,22 @@ describe("compact_context tool", () => {
 		expect(result.content).toContain("disabled for subagent sessions");
 	});
 
+	test("rejects compaction when thresholdCompact is false before compact or prompt", async () => {
+		const { session, calls } = sessionDouble({ model: BIG });
+		const result = await compactContextTool(session, {
+			getSettings: () => ({
+				compactModel: null,
+				compactSubagents: true,
+				thresholdCompact: false,
+			}),
+		}).execute({}, toolContext("s-1"));
+
+		expect(calls.order).toEqual([]);
+		expect(calls.compact).toEqual([]);
+		expect(calls.prompt).toEqual([]);
+		expect(result.content).toContain("threshold compaction is off");
+	});
+
 	test("allows subagent compaction when compactSubagents is true", async () => {
 		const { session, calls } = sessionDouble({ model: BIG });
 		const result = await compactContextTool(session, {

@@ -22,12 +22,15 @@ The settings file is `settings.json` in `$OPENCODE_CONTEXT_WATCH_STATE_HOME` whe
 | `sidebar` | `true` | Show the Context Watch section in the TUI sidebar. |
 | `compactModel` | `null` | Model to run compaction with, as `{ providerID, id, variant? }`. `null` compacts with the session's own model. |
 | `compactSubagents` | `false` | Let warnings and `compact_context` work in subagent sessions. |
+| `thresholdCompact` | `true` | Allow threshold warnings and `compact_context`. `false` turns threshold compaction off and ignores `warnPercent` and `warnTokens`; idle compaction is separate. |
 | `idleCompactMinutes` | `"auto"` | Minutes to wait, counted from when the last request was sent, before an idle session at or above `idleCompactMinTokens` compacts itself. `"auto"` waits 90% of the model's `cache.ttl`, or 4 minutes if the model has none. `0` turns idle compaction off. |
 | `idleCompactMinTokens` | `200000` | Minimum context tokens a session must end a turn with before idle compaction can arm. Must be a finite number `>= 0`; `0` removes the floor. |
 | `idleCompactByModel` | `{}` | Per-model waits, keyed by `"providerID/modelID"`. Overrides `idleCompactMinutes` for that model. `0` turns idle compaction off for that model. |
 | `idleCompactSubagents` | `false` | Also idle-compact subagent sessions. |
 
 Either warning check can turn the warning on. Turn one off with `null`. If the model window is unknown, only the token check applies.
+
+`thresholdCompact: false` turns threshold compaction off: no warning is injected, the sidebar reports the warning bands off, and `compact_context` is disabled. `warnPercent` and `warnTokens` keep their values for when it is turned back on. Idle compaction is controlled separately.
 
 `rearmPercent` and `rearmTokens` only control how often the warning is logged. They never stop the warning itself.
 
