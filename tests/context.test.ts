@@ -5,6 +5,7 @@ import {
 	renderMessage,
 	usageTotal,
 	warningMessage,
+	warningNotice,
 } from "../src/context";
 
 const OPTS: AssessOptions = {
@@ -130,6 +131,22 @@ describe("renderMessage", () => {
 		expect(renderMessage("at {usage}", undefined, 300_000, undefined)).toBe(
 			"at 300,000 tokens",
 		);
+	});
+});
+
+describe("warningNotice", () => {
+	test("carries the usage phrase and the rendered warning", () => {
+		expect(warningNotice("at {usage}", 82.4, 1500, 2000)).toEqual({
+			description: "Context 82% (1,500/2,000 tokens)",
+			text: "at 82% (1,500/2,000 tokens)",
+		});
+	});
+
+	test("names only the token count without a window", () => {
+		expect(warningNotice("at {usage}", undefined, 300_000, undefined)).toEqual({
+			description: "Context 300,000 tokens",
+			text: "at 300,000 tokens",
+		});
 	});
 });
 

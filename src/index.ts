@@ -13,6 +13,7 @@ import {
 	usagePhrase,
 	usageTotal,
 	warningMessage,
+	warningNotice,
 } from "./context";
 import { isBusyStatus, startIdleAutoCompact } from "./idle";
 import { Contract } from "./rpc";
@@ -608,6 +609,25 @@ export default {
 						console.log(
 							`${PREFIX} ${event.sessionID} at ${usagePhrase(result.pct, tokens, window)}`,
 						);
+					}
+					if (typeof ctx.session.synthetic === "function") {
+						const notice = warningNotice(
+							settings.message,
+							result.pct,
+							tokens,
+							window,
+						);
+						try {
+							await ctx.session.synthetic({
+								sessionID: event.sessionID,
+								description: notice.description,
+								text: notice.text,
+								metadata: { source: "context-watch" },
+								resume: false,
+							});
+						} catch (err) {
+							console.error(`${PREFIX} notice failed:`, err);
+						}
 					}
 				}
 				// The appended message is never persisted, so the rearm must not gate

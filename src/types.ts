@@ -1,8 +1,9 @@
 /**
  * Narrow structural types for the OpenCode V2 plugin context members this
  * plugin calls. Verified against OpenCode 2.0.16 on 2026-09-25; session list
- * and time fields live-probed on 2026-12-18 (GET /api/session). Widen them
- * only from a live probe, never from a package type.
+ * and time fields live-probed on 2026-12-18 (GET /api/session);
+ * `session.synthetic` live-probed on 2026-12-29. Widen them only from a live
+ * probe, never from a package type.
  */
 
 export interface StepTokens {
@@ -85,8 +86,18 @@ export interface RpcRegistration {
 	};
 }
 
+/** Input to `session.synthetic` (live probe 2026-12-29). */
+export interface SyntheticNotice {
+	sessionID: string;
+	text: string;
+	description?: string;
+	metadata?: Record<string, unknown>;
+	resume?: boolean;
+}
+
 export interface SessionCommands {
 	get?(input: { sessionID: string }): Promise<unknown>;
+	synthetic?(input: SyntheticNotice): Promise<unknown>;
 	list?(input?: { cursor?: string; limit?: number }): Promise<unknown>;
 	switchModel?(input: {
 		sessionID: string;

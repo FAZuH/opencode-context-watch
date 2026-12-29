@@ -33,6 +33,7 @@ and session-model rows come from the 2.3.0 promise API.
 | `await ctx.session.switchModel({ sessionID, model })` | `model: { providerID, id, variant? }`; applies from the next model call | switch to the compact model and restore the original |
 | `ctx.session.get({ sessionID })` | resolves the session record (wrapped as `{ data }` by the service client); its `model` is `{ id, providerID, variant }` (`id` may contain slashes, `variant` optional), optional `parentID` is a non-empty string for subagent sessions, `tokens` is cumulative, and `time` carries numeric epoch-ms `idle`/`busy` (busy > idle means busy; idle > busy means idle; a newly busy session has `busy` and no `idle`; boolean compatibility is kept) and `archived` | original model, window/status fallback, subagent detection, idle fire-time checks |
 | `await ctx.session.prompt({ sessionID, text, delivery: "steer" })` | admits a user message; rejects with `PromptConflictError` | post `continue` after manual `compact_context` summary only |
+| `await ctx.session.synthetic({ sessionID, text, description, metadata, resume })` | live-probed on 2.7.0 (2026-12-29); stores a synthetic transcript entry; `resume: false` keeps it from waking the model | the warning session notice on a rearm rise |
 
 A live read-only probe of `GET /api/session` on 2026-12-18 confirmed the
 session list envelope, epoch-ms `time.idle`/`time.busy` values (with no `busy`
@@ -136,6 +137,12 @@ line is only visible in a real service log.
 `lastWarned` maps `sessionID → { pct, tokens }` to the value each band last
 logged at. A band re-logs only after rising `rearmPercent` points or
 `rearmTokens` tokens. **The rearm never gates the injection.**
+
+The same rearm rise posts one session notice via `ctx.session.synthetic`:
+`description` is the usage phrase (`Context 82% (82,000/100,000 tokens)`),
+`text` is the rendered warning, `metadata.source` is `"context-watch"`, and
+`resume: false` avoids waking the model. It is best-effort: a host without
+`session.synthetic` or a failing call still injects the warning.
 
 The appended message exists only in the current hook call's array — opencode
 never persists it, and the session loop re-reads messages from the store each

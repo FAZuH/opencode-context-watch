@@ -79,11 +79,21 @@ interface Fix {
 	sessionGetFails?: boolean;
 	noGet?: boolean;
 	noSwitchModel?: boolean;
+	noSynthetic?: boolean;
+	syntheticFails?: unknown;
 	switchModelFails?: (input: {
 		sessionID: string;
 		model: ModelRef;
 	}) => unknown;
 	promptFails?: unknown;
+}
+
+interface SyntheticCall {
+	sessionID: string;
+	text: string;
+	description?: string;
+	metadata?: Record<string, unknown>;
+	resume?: boolean;
 }
 
 interface StatusResult {
@@ -126,6 +136,7 @@ function fakeContext(fix: Fix = {}) {
 	let getSettingsHandler: ((input: unknown) => Promise<unknown>) | undefined;
 	let setSettingHandler: ((input: unknown) => Promise<unknown>) | undefined;
 	const emits: EmittedEvent[] = [];
+	const synthetics: SyntheticCall[] = [];
 	let toolDefinition: ToolDefinition | undefined;
 	let toolDisposals = 0;
 	const calls: {
@@ -174,6 +185,14 @@ function fakeContext(fix: Fix = {}) {
 					},
 				};
 			},
+			...(fix.noSynthetic
+				? {}
+				: {
+						synthetic: async (input: SyntheticCall) => {
+							synthetics.push(input);
+							if (fix.syntheticFails !== undefined) throw fix.syntheticFails;
+						},
+					}),
 			...(fix.noGet
 				? {}
 				: {
@@ -292,6 +311,7 @@ function fakeContext(fix: Fix = {}) {
 			return (await setSettingHandler(input)) as SettingsResult;
 		},
 		emits: () => emits,
+		synthetics: () => synthetics,
 		disposals: () => disposals,
 		aborted: () => signal?.aborted === true,
 		toolDefinition: () => toolDefinition,
@@ -493,6 +513,76 @@ describe("plugin setup", () => {
 			expect(log.mock.calls.length).toBe(2);
 		} finally {
 			log.mockRestore();
+		}
+	});
+
+	test("a warning crossing posts a session notice with the board notice shape", async () => {
+		const fake = await start({
+			options: { warnPercent: 0.8 },
+			models: MODELS,
+		});
+		await fake.emit(stepEnded("s1", { input: 90_000 }));
+		await fake.request({ sessionID: "s1" });
+		await drain();
+		expect(fake.synthetics()).toEqual([
+			{
+				sessionID: "s1",
+				description: "Context 90% (90,000/100,000 tokens)",
+				text: DEFAULTS.message,
+				metadata: { source: "context-watch" },
+				resume: false,
+			},
+		]);
+	});
+
+	test("the injection repeats but the notice follows the rearm band", async () => {
+		const fake = await start({
+			options: { warnPercent: 0.8 },
+			models: MODELS,
+		});
+		await fake.emit(stepEnded("s1", { input: 90_000 }));
+		expect(await fake.request({ sessionID: "s1" })).toHaveLength(1);
+		expect(await fake.request({ sessionID: "s1" })).toHaveLength(1);
+		await drain();
+		expect(fake.synthetics()).toHaveLength(1);
+
+		await fake.emit(stepEnded("s1", { input: 95_000 }));
+		expect(await fake.request({ sessionID: "s1" })).toHaveLength(1);
+		await drain();
+		expect(fake.synthetics()).toHaveLength(2);
+		expect(fake.synthetics()[1]?.description).toBe(
+			"Context 95% (95,000/100,000 tokens)",
+		);
+	});
+
+	test("a host without session notices still injects the warning", async () => {
+		const fake = await start({
+			options: { warnPercent: 0.8 },
+			models: MODELS,
+			noSynthetic: true,
+		});
+		await fake.emit(stepEnded("s1", { input: 90_000 }));
+		expect(await fake.request({ sessionID: "s1" })).toHaveLength(1);
+	});
+
+	test("a failing notice is logged and does not stop the warning", async () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const fake = await start({
+				options: { warnPercent: 0.8 },
+				models: MODELS,
+				syntheticFails: new Error("notice boom"),
+			});
+			await fake.emit(stepEnded("s1", { input: 90_000 }));
+			expect(await fake.request({ sessionID: "s1" })).toHaveLength(1);
+			await drain();
+			expect(
+				error.mock.calls.some((call) =>
+					String(call[0]).includes("notice failed"),
+				),
+			).toBe(true);
+		} finally {
+			error.mockRestore();
 		}
 	});
 

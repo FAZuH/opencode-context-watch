@@ -10,7 +10,8 @@ split along; use them in code, docs and reviews.
 | **Context usage** | How full the window is for warnings: the last completed step's `input + output + reasoning + cache.read + cache.write` (what opencode's context meter shows). Never sum `input` across steps — each step's `input` is the whole context at request time. |
 | **Step sample** | The `session.step.ended` usage for a session. Cumulative `session.usage.updated` events are not a sample. No sample yet means no warning. |
 | **Threshold band** | One of two crossing conditions, OR'd: the **percent band** (`usage/window >= warnPercent`) needs a known window; the **tokens band** (`usage >= warnTokens`) is window-independent. |
-| **Rearm** | Log rule: a band re-logs only after rising `rearmPercent` points or `rearmTokens` tokens since the last log. The rearm NEVER gates the injection. |
+| **Rearm** | Log and notice rule: a band re-logs and posts a notice only after rising `rearmPercent` points or `rearmTokens` tokens since the last one. The rearm NEVER gates the injection. |
+| **Warning notice** | The synthetic session notice posted via `ctx.session.synthetic` on a rearm rise: `description` is the usage phrase, `text` is the rendered warning, `metadata.source` is `"context-watch"`, `resume: false`. Best-effort; its failure never blocks the injection. |
 | **Warning injection** | The transient synthetic user message appended to the current hook call's message list while above a band. Never persisted, so it is appended on EVERY above-threshold request. The default tells the agent to call `compact_context`. |
 | **Config problem** | A `{ key, message }` validation failure from `resolveOptions`; console-logged, the key falls back to its default. |
 | **Compaction** | Freeing context by summarizing the session. OpenCode performs it; manual `compact_context` admits it and, when a compact model is set, switches to it for the compaction and back before posting `continue`. Idle auto-compaction admits it after an idle timeout without posting `continue`. |
@@ -38,9 +39,9 @@ split along; use them in code, docs and reviews.
 | `src/config.ts` | Pure validation of `ctx.options` with per-key fallback; reports problems, including the `compactModel` ref shape and the `idleCompactMinutes` / `idleCompactMinTokens` / `idleCompactByModel` / `idleCompactSubagents` idle settings and `compactSubagents`. |
 | `src/subagent.ts` | Cached `parentID` lookup (direct and `{ data }` envelope) shared by the context hook, `compact_context` tool, and idle fire check; forget on deletion, fallback to root on missing/failing `session.get`. |
 | `src/compact.ts` | The `compact_context` tool definition and compact-model override lifecycle: session resolution, subagent gate, switch/compact/restore, pending overrides (including no-continue idle overrides), event handlers, error-to-result handling. |
-| `src/context.ts` | Pure usage totals, threshold assessment, warning text, synthetic message. |
+| `src/context.ts` | Pure usage totals, threshold assessment, warning text, warning notice, synthetic message. |
 | `src/idle.ts` | Idle-period domain: effective per-model timeouts, effective `idleCompactMinTokens` threshold, step context tracking, execution-end scheduling, fire checks, live threshold re-check, subagent gate, activity cancel, idle compaction with no continuation, idle status/snapshot, tracked sessions, cleanup. |
 | `src/snapshot.ts` | Snapshot RPC data shapes and session metadata parsing/merging helpers. |
 | `src/rpc.ts` | The `context-watch` RPC contract schemas for methods (`status`, `idleStatus`, `snapshot`, `getSettings`, `setSetting`) and events (`changed`, `idleChanged`, `activityChanged`, `settingsChanged`). |
-| `src/types.ts` | Narrow structural types for the V2 context members the plugin calls, including `session.switchModel`, `session.get`, `session.compact`, and `SessionInfo` `parentID`/time/tokens/model. |
+| `src/types.ts` | Narrow structural types for the V2 context members the plugin calls, including `session.switchModel`, `session.get`, `session.compact`, `session.synthetic`, and `SessionInfo` `parentID`/time/tokens/model. |
 | `src/index.ts` | Composition root: model-window map, usage cache, pending override map, session metadata/state/execution/compaction tracking, idle controller, subagent resolver, snapshot builder, context hook, events, cleanup. |
