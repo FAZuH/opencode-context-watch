@@ -203,9 +203,15 @@ It reuses `compactWithContinue` from `src/compact.ts`: `session.compact`, the
 lifecycle, including the `continue` queued on `session.compaction.ended`. It
 does not start while the session is compacting, holding a pending override, or
 already attempting a compaction. One per-session latch allows one compaction
-per crossing; it re-arms on `session.compaction.ended`, `session.compaction.failed`,
-when a sample drops below the window, or on session deletion. A failed admission
-keeps the latch until one of those clears it, so a failing host does not loop.
+per crossing; it is a process-wide claim shared by every loaded plugin instance
+(keyed by session ID and the plugin settings file), because each location's
+instance receives the same execution-end event. The same claim guards the
+`continue` enqueue, and `compactWithContinue` also holds a short process-wide
+admission claim across `compact` + `prompt` so concurrent callers cannot both
+admit. The crossing claim re-arms on `session.compaction.ended`,
+`session.compaction.failed`, when a sample drops below the window, or on session
+deletion. A failed admission keeps the latch until one of those clears it, so a
+failing host does not loop.
 
 It is gated by effective `thresholdCompact`; for a subagent session it also
 follows effective `compactSubagents` (not `idleCompactSubagents`, which gates
