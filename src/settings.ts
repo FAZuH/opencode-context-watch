@@ -40,6 +40,7 @@ export const DEFAULT_SETTINGS: ContextWatchSettings = {
 
 export type SettingKey = keyof ContextWatchSettings;
 export type SettingValue = ContextWatchSettings[SettingKey];
+export type SessionOverrides = Partial<ContextWatchSettings>;
 
 export type SettingValidation =
 	| { ok: true; key: SettingKey; value: SettingValue }
@@ -97,8 +98,12 @@ function readStoredRaw(): Record<string, unknown> {
 	return parsed as Record<string, unknown>;
 }
 
-function readStoredValues(): Partial<ContextWatchSettings> {
-	const raw = readStoredRaw();
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	typeof value === "object" && value !== null && !Array.isArray(value);
+
+function readStoredGlobals(
+	raw: Record<string, unknown>,
+): Partial<ContextWatchSettings> {
 	const stored: Partial<ContextWatchSettings> = {};
 	const storedRecord = stored as Record<string, unknown>;
 
@@ -128,9 +133,53 @@ function readStoredValues(): Partial<ContextWatchSettings> {
 	return stored;
 }
 
-export function readSettings(optionsRaw: unknown): ContextWatchSettings {
+function readStoredOverrides(
+	raw: Record<string, unknown>,
+): Record<string, SessionOverrides> {
+	const result: Record<string, SessionOverrides> = {};
+	if (!Object.hasOwn(raw, "sessionOverrides")) return result;
+	const root = raw.sessionOverrides;
+	if (!isRecord(root)) {
+		console.error(
+			`${PREFIX} sessionOverrides: must be an object (got ${JSON.stringify(root)})`,
+		);
+		return result;
+	}
+	for (const sessionID of Object.keys(root)) {
+		if (sessionID.trim().length === 0) {
+			console.error(`${PREFIX} sessionOverrides: empty session ID (ignored)`);
+			continue;
+		}
+		const entry = root[sessionID];
+		if (!isRecord(entry)) {
+			console.error(
+				`${PREFIX} sessionOverrides.${sessionID}: must be an object (got ${JSON.stringify(entry)})`,
+			);
+			continue;
+		}
+		const parsed: SessionOverrides = {};
+		const parsedRecord = parsed as Record<string, unknown>;
+		for (const key of Object.keys(entry)) {
+			if (!Object.hasOwn(DEFAULT_SETTINGS, key)) continue;
+			const validated = validateSetting(key, entry[key]);
+			if (!validated.ok) {
+				console.error(
+					`${PREFIX} sessionOverrides.${sessionID}.${key}: ${validated.error}`,
+				);
+				continue;
+			}
+			parsedRecord[key] = validated.value;
+		}
+		if (Object.keys(parsed).length > 0) result[sessionID] = parsed;
+	}
+	return result;
+}
+
+function mergeStoredSettings(
+	optionsRaw: unknown,
+	stored: Partial<ContextWatchSettings>,
+): ContextWatchSettings {
 	const base = resolveOptions(optionsRaw).options;
-	const stored = readStoredValues();
 	const pick = <K extends keyof ContextWatchSettings>(
 		key: K,
 		fallback: ContextWatchSettings[K],
@@ -161,6 +210,41 @@ export function readSettings(optionsRaw: unknown): ContextWatchSettings {
 		compactSubagents: pick("compactSubagents", base.compactSubagents),
 		thresholdCompact: pick("thresholdCompact", base.thresholdCompact),
 	};
+}
+
+export interface SettingsState {
+	global: ContextWatchSettings;
+	overrides: Record<string, SessionOverrides>;
+}
+
+/** One settings-file read for global settings and every session override. */
+export function readSettingsState(optionsRaw: unknown): SettingsState {
+	const raw = readStoredRaw();
+	return {
+		global: mergeStoredSettings(optionsRaw, readStoredGlobals(raw)),
+		overrides: readStoredOverrides(raw),
+	};
+}
+
+export function readSettings(optionsRaw: unknown): ContextWatchSettings {
+	return readSettingsState(optionsRaw).global;
+}
+
+export function applyOverrides(
+	global: ContextWatchSettings,
+	overrides: SessionOverrides | undefined,
+): ContextWatchSettings {
+	return overrides && Object.keys(overrides).length > 0
+		? { ...global, ...overrides }
+		: global;
+}
+
+export function readSessionOverrides(sessionID: string): SessionOverrides {
+	return readSettingsState(undefined).overrides[sessionID] ?? {};
+}
+
+export function sessionOverrideSessionIDs(): string[] {
+	return Object.keys(readSettingsState(undefined).overrides);
 }
 
 export function validateSetting(
@@ -359,13 +443,7 @@ export function validateSetting(
 	}
 }
 
-export function setSetting(key: unknown, value: unknown): SetSettingResult {
-	const validated = validateSetting(key, value);
-	if (!validated.ok) return { ok: false, error: validated.error };
-
-	const raw = readStoredRaw();
-	raw[validated.key] = validated.value;
-
+function writeStoredRaw(raw: Record<string, unknown>): SetSettingResult {
 	const file = settingsFile();
 	const temp = `${file}.${process.pid}-${randomUUID()}.tmp`;
 	try {
@@ -382,4 +460,105 @@ export function setSetting(key: unknown, value: unknown): SetSettingResult {
 		console.error(`${PREFIX} settings write failed: ${message}`);
 		return { ok: false, error: `could not write settings: ${message}` };
 	}
+}
+
+export function setSetting(key: unknown, value: unknown): SetSettingResult {
+	const validated = validateSetting(key, value);
+	if (!validated.ok) return { ok: false, error: validated.error };
+
+	const raw = readStoredRaw();
+	raw[validated.key] = validated.value;
+	return writeStoredRaw(raw);
+}
+
+function validSessionID(sessionID: unknown): string | undefined {
+	return typeof sessionID === "string" && sessionID.trim().length > 0
+		? sessionID
+		: undefined;
+}
+
+function overrideRoot(raw: Record<string, unknown>): Record<string, unknown> {
+	return isRecord(raw.sessionOverrides) ? { ...raw.sessionOverrides } : {};
+}
+
+export function setSessionOverride(
+	sessionID: unknown,
+	key: unknown,
+	value: unknown,
+): SetSettingResult {
+	const id = validSessionID(sessionID);
+	if (!id) return { ok: false, error: "sessionID must be a non-empty string" };
+	const validated = validateSetting(key, value);
+	if (!validated.ok) return { ok: false, error: validated.error };
+
+	const raw = readStoredRaw();
+	const root = overrideRoot(raw);
+	const existing = isRecord(root[id]) ? root[id] : {};
+	root[id] = {
+		...(existing as Record<string, unknown>),
+		[validated.key]: validated.value,
+	};
+	raw.sessionOverrides = root;
+	return writeStoredRaw(raw);
+}
+
+export function resetSessionOverride(
+	sessionID: unknown,
+	key: unknown,
+): SetSettingResult {
+	const id = validSessionID(sessionID);
+	if (!id) return { ok: false, error: "sessionID must be a non-empty string" };
+	if (typeof key !== "string" || !Object.hasOwn(DEFAULT_SETTINGS, key)) {
+		return { ok: false, error: `unknown setting "${String(key)}"` };
+	}
+	const raw = readStoredRaw();
+	if (!isRecord(raw.sessionOverrides)) return { ok: true };
+	const root = { ...raw.sessionOverrides };
+	const entry = root[id];
+	if (!isRecord(entry) || !Object.hasOwn(entry, key)) return { ok: true };
+	const next = { ...entry };
+	Reflect.deleteProperty(next, key);
+	if (Object.keys(next).length === 0) Reflect.deleteProperty(root, id);
+	else root[id] = next;
+	if (Object.keys(root).length === 0) {
+		Reflect.deleteProperty(raw, "sessionOverrides");
+	} else raw.sessionOverrides = root;
+	return writeStoredRaw(raw);
+}
+
+export function resetAllSessionOverrides(sessionID: unknown): SetSettingResult {
+	const id = validSessionID(sessionID);
+	if (!id) return { ok: false, error: "sessionID must be a non-empty string" };
+	const raw = readStoredRaw();
+	if (
+		!isRecord(raw.sessionOverrides) ||
+		!Object.hasOwn(raw.sessionOverrides, id)
+	) {
+		return { ok: true };
+	}
+	const root = { ...raw.sessionOverrides };
+	Reflect.deleteProperty(root, id);
+	if (Object.keys(root).length === 0) {
+		Reflect.deleteProperty(raw, "sessionOverrides");
+	} else raw.sessionOverrides = root;
+	return writeStoredRaw(raw);
+}
+
+/** Remove a deleted session's overrides; returns true when the file changed. */
+export function removeSessionOverrides(sessionID: string): boolean {
+	const id = validSessionID(sessionID);
+	if (!id) return false;
+	const raw = readStoredRaw();
+	if (
+		!isRecord(raw.sessionOverrides) ||
+		!Object.hasOwn(raw.sessionOverrides, id)
+	) {
+		return false;
+	}
+	const root = { ...raw.sessionOverrides };
+	Reflect.deleteProperty(root, id);
+	if (Object.keys(root).length === 0) {
+		Reflect.deleteProperty(raw, "sessionOverrides");
+	} else raw.sessionOverrides = root;
+	return writeStoredRaw(raw).ok;
 }

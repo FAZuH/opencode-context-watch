@@ -89,7 +89,12 @@ describe("RPC contract", () => {
 		expect(item.required).toContain("context");
 		expect(item.required).toContain("compaction");
 		expect(item.required).toContain("idle");
+		expect(item.required).toContain("overrideCount");
 		expect(item.required).toContain("subagents");
+		expect(item.properties.overrideCount).toEqual({ type: "number" });
+		expect(item.properties.idle.properties.reason).toEqual({
+			type: "string",
+		});
 		expect(item.properties.context.required).toEqual([
 			"warnPercent",
 			"warnTokens",
@@ -134,5 +139,64 @@ describe("RPC contract", () => {
 			required: ["armed", "minTokens"],
 			additionalProperties: false,
 		});
+	});
+});
+
+describe("session override RPC contract", () => {
+	test("getSessionSettings returns overrides, owner and resolved settings", () => {
+		const method = Contract.methods.getSessionSettings;
+		expect(method.input.required).toEqual(["sessionID"]);
+		expect(method.output.required).toEqual(["ok"]);
+		expect(method.output.properties.overrides).toEqual({
+			type: "object",
+			properties: Contract.methods.getSettings.output.properties,
+			additionalProperties: false,
+		});
+		expect(method.output.properties.global).toBe(
+			Contract.methods.getSettings.output,
+		);
+		expect(method.output.properties.effective).toBe(
+			Contract.methods.getSettings.output,
+		);
+		expect(method.output.properties.ownerSessionID).toEqual({
+			type: "string",
+		});
+		expect(method.output.properties.ownerTitle).toEqual({ type: "string" });
+		expect(method.output.properties.isSubagent).toEqual({ type: "boolean" });
+		expect(method.output.properties.overrideCount).toEqual({ type: "number" });
+	});
+
+	test("set and reset calls are separate and require a session ID", () => {
+		expect(Contract.methods.setSessionOverride.input.required).toEqual([
+			"sessionID",
+			"key",
+			"value",
+		]);
+		expect(Contract.methods.resetSessionOverride.input.required).toEqual([
+			"sessionID",
+			"key",
+		]);
+		expect(Contract.methods.resetSessionAllOverrides.input.required).toEqual([
+			"sessionID",
+		]);
+		for (const method of [
+			Contract.methods.setSessionOverride,
+			Contract.methods.resetSessionOverride,
+			Contract.methods.resetSessionAllOverrides,
+		]) {
+			expect(method.output.required).toEqual(["ok"]);
+			expect(method.output.properties.error).toEqual({ type: "string" });
+		}
+	});
+
+	test("overridesChanged carries sessionID, overrides and count", () => {
+		const schema = Contract.events.overridesChanged.schema;
+		expect(schema.required).toEqual(["sessionID", "overrides", "count"]);
+		expect(schema.properties.overrides).toEqual({
+			type: "object",
+			properties: Contract.methods.getSettings.output.properties,
+			additionalProperties: false,
+		});
+		expect(schema.properties.count).toEqual({ type: "number" });
 	});
 });

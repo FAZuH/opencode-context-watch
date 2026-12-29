@@ -151,3 +151,89 @@ describe("subagent detection", () => {
 		expect(calls).toBe(2);
 	});
 });
+
+describe("ownerOf", () => {
+	test("walks nested parents to the confirmed root and caches", async () => {
+		const calls: string[] = [];
+		const records = new Map<string, unknown>([
+			["g", { data: { parentID: "c" } }],
+			["c", { data: { parentID: "r" } }],
+			["r", { data: { title: "Root" } }],
+		]);
+		const session: SessionCommands = {
+			get: async ({ sessionID }) => {
+				calls.push(sessionID);
+				return records.get(sessionID);
+			},
+		};
+		const resolver = createSubagentResolver(session);
+		expect(await resolver.ownerOf("g")).toEqual({
+			ownerID: "r",
+			isSubagent: true,
+			complete: true,
+		});
+		expect(calls).toEqual(["g", "c", "r"]);
+		expect(await resolver.ownerOf("g")).toEqual({
+			ownerID: "r",
+			isSubagent: true,
+			complete: true,
+		});
+		expect(calls).toEqual(["g", "c", "r"]);
+	});
+
+	test("does not cache an incomplete nested walk when a parent lookup fails", async () => {
+		let failC = true;
+		const calls: string[] = [];
+		const session: SessionCommands = {
+			get: async ({ sessionID }) => {
+				calls.push(sessionID);
+				if (sessionID === "c" && failC) throw new Error("get boom");
+				if (sessionID === "g") return { data: { parentID: "c" } };
+				if (sessionID === "c") return { data: { parentID: "r" } };
+				if (sessionID === "r") return { data: { title: "Root" } };
+				return { data: undefined };
+			},
+		};
+		const resolver = createSubagentResolver(session);
+		expect(await resolver.ownerOf("g")).toEqual({
+			ownerID: "g",
+			isSubagent: true,
+			complete: false,
+		});
+		expect(calls).toEqual(["g", "c"]);
+		failC = false;
+		expect(await resolver.ownerOf("g")).toEqual({
+			ownerID: "r",
+			isSubagent: true,
+			complete: true,
+		});
+		expect(calls).toEqual(["g", "c", "c", "r"]);
+		const afterHeal = calls.length;
+		expect(await resolver.ownerOf("g")).toEqual({
+			ownerID: "r",
+			isSubagent: true,
+			complete: true,
+		});
+		expect(calls.length).toBe(afterHeal);
+	});
+
+	test("reports an incomplete walk for missing records and cycles", async () => {
+		const missing = createSubagentResolver({});
+		expect(await missing.ownerOf("s1")).toEqual({
+			ownerID: "s1",
+			isSubagent: false,
+			complete: false,
+		});
+		const cycle: SessionCommands = {
+			get: async ({ sessionID }) => ({
+				data: { parentID: sessionID === "a" ? "b" : "a" },
+			}),
+		};
+		const resolver = createSubagentResolver(cycle);
+		expect(await resolver.ownerOf("a")).toEqual({
+			ownerID: "a",
+			isSubagent: true,
+			complete: false,
+		});
+	});
+});

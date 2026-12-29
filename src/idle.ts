@@ -67,6 +67,8 @@ export interface IdleStatus {
 export interface IdleSnapshot extends IdleStatus {
 	armedAt?: number;
 	lastRequestAt?: number;
+	/** Why no timer is armed, when unarmed. Snapshot-only. */
+	reason?: string;
 }
 
 interface IdleMember {
@@ -75,11 +77,13 @@ interface IdleMember {
 	compacting: Set<string>;
 	pending: Map<string, PendingOverride>;
 	compactAttempting: Set<string>;
-	getSettings: () => ContextWatchSettings;
+	getSettings: (sessionID?: string) => ContextWatchSettings;
 	context: Map<string, number>;
 	timers: Map<string, IdleTimer>;
 	/** When each session's latest model request was sent. */
 	sent: Map<string, number>;
+	/** Subagents skipped at turn end only by the subagent gate. */
+	deferredSubagents: Set<string>;
 	firing: Set<string>;
 	epochs: Map<string, number>;
 	warnedCompactUnsupported: boolean;
@@ -88,7 +92,7 @@ interface IdleMember {
 }
 
 function statusOf(member: IdleMember, sessionID: string): IdleStatus {
-	const minTokens = member.getSettings().idleCompactMinTokens;
+	const minTokens = member.getSettings(sessionID).idleCompactMinTokens;
 	const entry = member.timers.get(sessionID);
 	if (!entry) return { armed: false, minTokens };
 	return {
@@ -239,6 +243,44 @@ export function effectiveIdleMinutes(
 		return settings.idleCompactByModel[key] ?? 0;
 	}
 	return settings.idleCompactMinutes;
+}
+
+function formatMinTokens(tokens: number): string {
+	if (tokens >= 1_000_000) {
+		const value = tokens / 1_000_000;
+		return `${Number.isInteger(value) ? value : Number(value.toFixed(1))}M`;
+	}
+	if (tokens >= 1_000) {
+		const value = tokens / 1_000;
+		return `${Number.isInteger(value) ? value : Number(value.toFixed(1))}k`;
+	}
+	return String(tokens);
+}
+
+/** Why an unarmed session has no idle timer, for the snapshot's idle line. */
+export function idleNoTimerReason(input: {
+	settings: Pick<
+		ContextWatchSettings,
+		| "idleCompactMinutes"
+		| "idleCompactByModel"
+		| "idleCompactSubagents"
+		| "idleCompactMinTokens"
+	>;
+	model?: { providerID?: unknown; id?: unknown };
+	isSubagent: boolean;
+	busy: boolean;
+	contextTokens?: number;
+}): string {
+	const minutes = effectiveIdleMinutes(input.settings, input.model);
+	if (minutes !== "auto" && minutes <= 0) return "Idle Compact is off";
+	if (input.isSubagent && !input.settings.idleCompactSubagents) {
+		return "Off for subagents";
+	}
+	if ((input.contextTokens ?? 0) < input.settings.idleCompactMinTokens) {
+		return `Below the ${formatMinTokens(input.settings.idleCompactMinTokens)} minimum`;
+	}
+	if (input.busy) return "Session is busy";
+	return "No timer. The next turn can start one.";
 }
 
 function parseTTL(ttl: unknown): number | undefined {
@@ -393,6 +435,7 @@ function clearSession(member: IdleMember, sessionID: string): void {
 	cancelTimer(member, sessionID);
 	member.sent.delete(sessionID);
 	member.context.delete(sessionID);
+	member.deferredSubagents.delete(sessionID);
 	bumpEpoch(member, sessionID);
 }
 
@@ -541,7 +584,7 @@ async function attemptIdleCompact(
 	const aborted = (): boolean =>
 		member.stopped || epochOf(member, sessionID) !== epoch;
 	try {
-		const settings = member.getSettings();
+		const settings = member.getSettings(sessionID);
 		if ((member.context.get(sessionID) ?? 0) < settings.idleCompactMinTokens) {
 			return;
 		}
@@ -620,6 +663,7 @@ function onStepEnded(
 function onActivity(member: IdleMember, sessionID: string): void {
 	if (!sessionID) return;
 	cancelTimer(member, sessionID);
+	member.deferredSubagents.delete(sessionID);
 	bumpEpoch(member, sessionID);
 }
 
@@ -639,7 +683,7 @@ async function onExecutionEnded(
 	const epoch = epochOf(member, sessionID);
 	const aborted = (): boolean =>
 		member.stopped || epochOf(member, sessionID) !== epoch;
-	const settings = member.getSettings();
+	const settings = member.getSettings(sessionID);
 	if (
 		(member.context.get(sessionID) ?? 0) < settings.idleCompactMinTokens ||
 		member.compacting.has(sessionID)
@@ -652,6 +696,11 @@ async function onExecutionEnded(
 	if (sent === undefined) return;
 	const fetched = await fetchSession(member, sessionID);
 	if (aborted()) return;
+	const parentID = fetched?.parentID;
+	if (parentID && !settings.idleCompactSubagents) {
+		member.deferredSubagents.add(sessionID);
+		return;
+	}
 	const timing = await idleTiming(member, settings, fetched?.session.model);
 	if (aborted() || !timing || !(timing.intervalMs > 0)) return;
 	if (
@@ -670,11 +719,15 @@ async function onExecutionEnded(
 
 /**
  * Re-evaluate every armed timer against live settings. A per-model map with
- * no resolvable session model leaves the timer to re-check at fire.
+ * no resolvable session model leaves the timer to re-check at fire. A subagent
+ * skipped at turn end only because the subagent gate was off is armed when a
+ * settings or override change turns the gate on and its prompt cache is alive.
  */
 async function onSettingsChanged(member: IdleMember): Promise<void> {
-	const settings = member.getSettings();
-	for (const [sessionID, entry] of [...member.timers]) {
+	for (const sessionID of [...member.timers.keys()]) {
+		const entry = member.timers.get(sessionID);
+		if (!entry) continue;
+		const settings = member.getSettings(sessionID);
 		if ((member.context.get(sessionID) ?? 0) < settings.idleCompactMinTokens) {
 			cancelTimer(member, sessionID);
 			continue;
@@ -682,6 +735,11 @@ async function onSettingsChanged(member: IdleMember): Promise<void> {
 		const fetched = await fetchSession(member, sessionID);
 		if (member.stopped) return;
 		if (member.timers.get(sessionID) !== entry) continue;
+		if (fetched?.parentID && !settings.idleCompactSubagents) {
+			cancelTimer(member, sessionID);
+			if (member.sent.has(sessionID)) member.deferredSubagents.add(sessionID);
+			continue;
+		}
 		const timing = await idleTiming(member, settings, fetched?.session.model);
 		if (member.stopped) return;
 		if (member.timers.get(sessionID) !== entry) continue;
@@ -695,6 +753,55 @@ async function onSettingsChanged(member: IdleMember): Promise<void> {
 		if (entry.minutes === minutes && entry.deadline === deadline) continue;
 		clearTimeout(entry.handle);
 		armTimer(member, sessionID, deadline, entry.armedAt, minutes);
+	}
+	for (const sessionID of [...member.deferredSubagents]) {
+		if (member.timers.has(sessionID)) {
+			member.deferredSubagents.delete(sessionID);
+			continue;
+		}
+		const settings = member.getSettings(sessionID);
+		if ((member.context.get(sessionID) ?? 0) < settings.idleCompactMinTokens) {
+			member.deferredSubagents.delete(sessionID);
+			continue;
+		}
+		const sent = member.sent.get(sessionID);
+		if (sent === undefined) {
+			member.deferredSubagents.delete(sessionID);
+			continue;
+		}
+		const fetched = await fetchSession(member, sessionID);
+		if (member.stopped) return;
+		if (member.timers.has(sessionID)) {
+			member.deferredSubagents.delete(sessionID);
+			continue;
+		}
+		if (!fetched) continue;
+		if (!fetched.parentID) {
+			member.deferredSubagents.delete(sessionID);
+			continue;
+		}
+		if (!settings.idleCompactSubagents) continue;
+		if (
+			member.compacting.has(sessionID) ||
+			member.pending.has(sessionID) ||
+			member.compactAttempting.has(sessionID) ||
+			member.firing.has(sessionID)
+		) {
+			continue;
+		}
+		const timing = await idleTiming(member, settings, fetched.session.model);
+		if (member.stopped) return;
+		// Keep the deferred mark while the timeout is 0 so raising it can arm.
+		if (!timing || !(timing.intervalMs > 0)) continue;
+		const now = Date.now();
+		const due = sent + timing.intervalMs;
+		// A cache that expired while the gate was off cannot be compacted warm.
+		if (now >= due && now >= sent + timing.lifetimeMs) {
+			member.deferredSubagents.delete(sessionID);
+			continue;
+		}
+		member.deferredSubagents.delete(sessionID);
+		armTimer(member, sessionID, due, sent, timing.intervalMs / 60_000);
 	}
 }
 
@@ -722,6 +829,7 @@ async function cleanup(member: IdleMember): Promise<void> {
 	}
 	member.context.clear();
 	member.sent.clear();
+	member.deferredSubagents.clear();
 	member.compactAttempting.clear();
 	member.firing.clear();
 	member.epochs.clear();
@@ -732,7 +840,7 @@ export interface IdleAutoCompactOptions {
 	compacting: Set<string>;
 	pending: Map<string, PendingOverride>;
 	compactAttempting: Set<string>;
-	getSettings: () => ContextWatchSettings;
+	getSettings: (sessionID?: string) => ContextWatchSettings;
 	/** Called after a session's timer is armed, cancelled or fired. */
 	onChange?: (sessionID: string, status: IdleStatus) => void;
 }
@@ -740,6 +848,7 @@ export interface IdleAutoCompactOptions {
 export interface IdleAutoCompact {
 	status(sessionID: string): IdleStatus;
 	snapshot(sessionID: string): IdleSnapshot;
+	contextTokens(sessionID: string): number | undefined;
 	trackedSessions(): string[];
 	onSettingsChanged(): Promise<void>;
 	onStepEnded(sessionID: string, tokens: StepTokens | undefined): void;
@@ -766,6 +875,7 @@ export async function startIdleAutoCompact(
 		context: new Map(),
 		timers: new Map(),
 		sent: new Map(),
+		deferredSubagents: new Set(),
 		firing: new Set(),
 		epochs: new Map(),
 		warnedCompactUnsupported: false,
@@ -775,6 +885,7 @@ export async function startIdleAutoCompact(
 	return {
 		status: (sessionID) => statusOf(member, sessionID),
 		snapshot: (sessionID) => snapshotOf(member, sessionID),
+		contextTokens: (sessionID) => member.context.get(sessionID),
 		trackedSessions: () => trackedSessions(member),
 		onSettingsChanged: () => onSettingsChanged(member),
 		onStepEnded: (sessionID, tokens) => onStepEnded(member, sessionID, tokens),

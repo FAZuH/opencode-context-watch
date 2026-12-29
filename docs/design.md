@@ -27,8 +27,8 @@ and session-model rows come from the 2.3.0 promise API; the
 | `session.status`, `session.execution.started`, `session.inbox.enqueued` | event stream entries carrying `data.sessionID`; `session.status` carries `status.type` `busy`, `retry`, or `idle` | cancel a pending idle timer; track session state (`session.status`) and execution start time (`session.execution.started`) |
 | `session.created`, `session.renamed` | event stream entries carrying session metadata (`sessionID`, `title`, `parentID`, `agent`, `model`, `location.directory`) and renamed `title` | track session metadata for snapshots |
 | `session.compaction.started/ended/failed` | event stream entries carrying `data.sessionID`; started may carry a string `reason` | suppress warnings, reset the pre-compaction sample, clear idle timer/context, track compaction metadata |
-| `session.deleted` | event stream entry carrying `data.sessionID` | prune per-session state, timers, idle context, metadata, execution/compaction state, and the subagent lookup cache |
-| `ctx.rpc.register(contract, handlers)` | resolves `{ events: { emit(type, data) } }`; optional on hosts without RPC | the sidebar's `status`, `idleStatus`, `snapshot`, `getSettings`, and `setSetting` methods; `changed`, `idleChanged`, `activityChanged`, and `settingsChanged` events |
+| `session.deleted` | event stream entry carrying `data.sessionID` | prune per-session state, timers, idle context, metadata, execution/compaction state, the subagent/owner caches, and stored session overrides |
+| `ctx.rpc.register(contract, handlers)` | resolves `{ events: { emit(type, data) } }`; optional on hosts without RPC | the sidebar's `status`, `idleStatus`, `snapshot`, `getSettings`, `setSetting`, `getSessionSettings`, `setSessionOverride`, `resetSessionOverride`, and `resetSessionAllOverrides` methods; `changed`, `idleChanged`, `activityChanged`, `settingsChanged`, and `overridesChanged` events |
 | `await ctx.tool.transform(cb)` | resolves `{ dispose() }`; `cb(editor)` is synchronous and `editor.add(definition)` registers a tool | the `compact_context` tool |
 | tool `execute(input, context)` | `context.sessionID` is the calling session; returns `{ content: string }` | session resolution and the result |
 | `await ctx.session.compact({ sessionID })` | admits a compaction and wakes the runner; rejects with `CompactionConflictError` | start the compaction |
@@ -65,16 +65,17 @@ setup ──► resolveOptions(ctx.options)          → log option problems onc
       ──► ctx.model.list().data                 → "providerID/modelID" → context window
       ──► idle controller + subagent resolver    → in-memory timers and cached parentID lookups
       ──► ctx.event.subscribe({ signal })       → usage, idle context/turn/activity/compaction events
-      ──► ctx.session.hook("experimental.step", cb) → readSettings → subagent gate → assess → push notice on rearm
-      ──► ctx.session.hook("context", cb)       → readSettings → subagent gate → assess → append warning, cancel idle timer
-      ──► ctx.tool.transform(cb)               → compact_context tool (live settings, pending overrides, subagent gate)
-      ──► ctx.rpc.register(contract, handlers)  → status / idleStatus / snapshot / getSettings / setSetting + events
+      ──► ctx.session.hook("experimental.step", cb) → effective settings → subagent gate → assess → push notice on rearm
+      ──► ctx.session.hook("context", cb)       → effective settings → subagent gate → assess → append warning, cancel idle timer
+      ──► ctx.tool.transform(cb)               → compact_context tool (live session settings, pending overrides, subagent gate)
+      ──► ctx.rpc.register(contract, handlers)  → status / idleStatus / snapshot / settings / session overrides + events
       └─► returns cleanup: abort stream, dispose registrations, clear idle timers/context/cache, best-effort model restore
 ```
 
-`readSettings(ctx.options)` runs fresh on each hook, idle attempt, and RPC call,
-so stored settings apply without a restart; the model-window map is built once
-at setup.
+`readSettingsState(ctx.options)` runs fresh on each hook, idle attempt, and RPC
+call and returns the global settings plus every session override, so stored
+settings and overrides apply without a restart; the model-window map is built
+once at setup.
 
 ```
 model request ──► session.step.ended ──► usage cache (per session)
@@ -267,6 +268,73 @@ context that no longer exists, so the first post-compaction request waits for a
 fresh `session.step.ended`. `session.deleted` drops the same entries plus the
 compacting mark and any pending override.
 
+## Per-session settings overrides
+
+Any `ContextWatchSettings` key can be overridden for one session ID. An
+override belongs to one session ID and applies to that session and its
+subagents, including nested subagents; sessions without an override keep the
+global behavior, and global settings are never modified by a session override.
+
+Storage is a top-level `sessionOverrides` object in `settings.json`:
+
+```json
+{
+  "sessionOverrides": {
+    "ses_parent": { "idleCompactMinutes": 2, "warnTokens": null }
+  }
+}
+```
+
+`readSettingsState` validates each stored override with `validateSetting` and
+drops invalid keys with a `[context-watch]` log, like global keys. `setSetting`
+and the override writers read the raw stored object, update one entry, and
+write the whole file through the same atomic 0600 temp-file rename, so globals
+and overrides survive each other's edits. Resetting the last key of a session
+removes the session entry; resetting the last session removes the
+`sessionOverrides` root. `null` is a stored value for `warnTokens`,
+`warnPercent`, and `compactModel`; resets are separate explicit calls.
+
+Ownership is resolved through `SubagentResolver.ownerOf`: it walks `parentID`
+with cached `session.get` lookups (bounded to avoid cycles) to the top-level
+ancestor, which owns the overrides. `ownerOf` reports `complete: true` only when
+the walk reached a confirmed root record; a missing or failing lookup, depth
+limit, or cycle returns `{ ownerID: sessionID, complete: false }` and is not
+cached, so the next resolution retries. `resolveSession` in `src/index.ts`
+caches `{ ownerID, isSubagent, ownerTitle }` per session only for a completed
+walk; `session.deleted` clears entries for the session and its children. A
+missing or failing lookup falls back to the session itself as root.
+
+Effective settings for a session are `{ ...resolvedGlobal, ...ownerOverrides }`.
+`resolvedGlobal` resolves `idleCompactMinutes` by model: the session's model
+entry from `idleCompactByModel` when present, else the general
+`idleCompactMinutes`. When an override sets `idleCompactMinutes`, the effective
+`idleCompactByModel` is cleared so the override beats both by-model and general
+values. `effectiveSettingsFor` resolves the owner before reading settings at
+entry points (context hook, `compact_context`, `status`, snapshot, RPC), while
+`effectiveSettingsSync` uses the cached owner for the synchronous idle
+`getSettings(sessionID)` contract. On a settings or override change,
+`resolveTrackedSessions` refreshes the owner cache for every tracked session
+before `idle.onSettingsChanged` runs. The resolved cache does not store the
+session model; `getSessionSettings` reads the current model with a fresh
+`session.get` whenever `idleCompactByModel` is non-empty, so its by-model
+`global` view follows a model switch. `sidebar` is read only as a global
+setting by the TUI; a stored per-session `sidebar` override is reported but has
+no per-session effect.
+
+RPC surface:
+
+- `getSessionSettings({ sessionID })` returns `{ ok, error?, sessionID,
+  ownerSessionID, ownerTitle?, isSubagent, overrides, overrideCount, global,
+  effective }`. It works with or without a snapshot. `global` is the resolved
+  by-model view and `effective` applies the owner's overrides on top.
+- `setSessionOverride({ sessionID, key, value })` validates and stores one
+  key under the resolved owner session ID.
+- `resetSessionOverride({ sessionID, key })` removes one key.
+- `resetSessionAllOverrides({ sessionID })` removes all keys for the session.
+- Successful writes and deletion cleanup emit `overridesChanged` with
+  `{ sessionID, overrides, count }`; deletion of a session with no overrides
+  emits nothing.
+
 ## Idle auto-compaction
 
 `idleCompactMinutes` (default `5`, `0` disables) and `idleCompactByModel`
@@ -292,15 +360,20 @@ excluded; missing or malformed buckets read as zero) and ignores
 A turn end — `session.execution.succeeded`, `.failed`, or `.interrupted` —
 cancels any existing timer, re-checks the context threshold
 `settings.idleCompactMinTokens`, resolves the effective timeout, and, when
-it is above zero, arms one `unref()`'d timer for that timeout. With a non-empty
-`idleCompactByModel`, the session model must resolve from `session.get`; a
-missing/failing lookup or no resolvable model skips scheduling instead of
-assuming the global timeout. An empty map uses `idleCompactMinutes` independent
-of model. Sessions below `idleCompactMinTokens`, disabled models, and sessions already
-compacting do not get a timer. Activity cancels a pending timer: `session.status` with
+it is above zero, arms one `unref()`'d timer for that timeout. The subagent
+gate is checked before arming: a session with a non-empty `parentID` and
+`idleCompactSubagents` false is not armed and is recorded in
+`deferredSubagents` instead, so it never shows a countdown that would end in
+nothing. With a non-empty `idleCompactByModel`, the session model must resolve
+from `session.get`; a missing/failing lookup or no resolvable model skips
+scheduling instead of assuming the global timeout. An empty map uses
+`idleCompactMinutes` independent of model. Sessions below
+`idleCompactMinTokens`, disabled models, and sessions already compacting do not
+get a timer. Activity cancels a pending timer: `session.status` with
 busy/retry, `session.execution.started`, `session.inbox.enqueued`, and a
-`context` hook call. Activity, deletion, compaction clear events, and a new
-schedule bump a per-session epoch so an in-flight attempt aborts.
+`context` hook call; activity and deletion also drop a deferred subagent.
+Activity, deletion, compaction clear events, and a new schedule bump a
+per-session epoch so an in-flight attempt aborts.
 
 When the timer fires it re-reads live settings, verifies the context is still
 at or above `settings.idleCompactMinTokens`, re-reads the session with
@@ -319,13 +392,29 @@ then calls `session.compact({ sessionID })` only and never `session.prompt`,
 so idle auto-compaction never posts a `continue` message. A failed compaction
 does not retry until a later turn records a qualifying step.
 
-On a live settings change, `onSettingsChanged` re-evaluates armed timers
-against the new settings: timers whose tracked context is below the new
-`idleCompactMinTokens` are cancelled at once; timers still at or above it keep
-their deadline unless the timeout changed and re-armed them. Lowering the floor
-never arms already-ended or historical sessions; only the next turn end arms.
+On a live settings or session-override change, `onSettingsChanged`
+re-evaluates every armed timer against that session's effective settings:
+timers whose tracked context is below the new `idleCompactMinTokens` or whose
+effective timeout became zero are cancelled at once; timers still eligible keep
+their deadline unless the timeout changed and re-armed them; a subagent timer
+whose gate turned off is cancelled and deferred. It then checks
+`deferredSubagents`: when the gate is now on, the effective timeout is
+positive, and the prompt cache is still alive, the subagent is armed from its
+original request time. A zero timeout or a transiently failing session lookup
+keeps the deferred mark so a later timeout change or retry can still arm it.
+This is what makes turning on `idleCompactSubagents` through a global setting
+or a parent session override start a timer for a subagent that was already
+idle. Lowering the floor never arms already-ended or historical sessions; only
+the next turn end arms.
 `idleStatus.minTokens` reports the effective `idleCompactMinTokens` whether a
 timer is armed or not, read from live settings on every status call.
+
+`idleNoTimerReason` computes the snapshot-only `reason` for an unarmed session
+in precedence order: `Idle Compact is off` when the effective minutes are zero,
+`Off for subagents` when the session is a subagent and the gate is off, `Below
+the <n> minimum` when its tracked context is under the effective floor, `Session
+is busy` when its state is busy/retry/compacting, else `No timer. The next turn
+can start one.`
 
 `session.compaction.started`, `.ended`, `.failed`, and `session.deleted`
 clear the timer, tracked context, and epoch. When `compactModel` is set and
@@ -367,6 +456,11 @@ an error without writing. `compactModel` is
 carried as an object or `null`, and the UI lists enabled models from the host's
 own `Models.List()` / `GET /api/model`; the plugin adds no model-list RPC.
 The existing `status` method and `changed` event schemas are unchanged.
+`getSettings` still returns only the global settings. The per-session override
+methods and `overridesChanged` event are described under [Per-session settings
+overrides](#per-session-settings-overrides); `getSessionSettings` adds the
+owner ID/title and the resolved global and effective views, and its `global`
+`idleCompactMinutes` is already the by-model value for the session's model.
 
 The report plugin's TUI sidebar consumes this contract. It keeps its own copy
 of the schema, subscribes to `changed` and `settingsChanged`, asks for
@@ -385,8 +479,9 @@ legacy entry consumed (`shown: true`) so it cannot reapply.
 
 `snapshot({})` returns `{ ok, generatedAt, sessions }` for every session this
 plugin instance tracks: the union of metadata, usage/step, idle timer/context,
-execution, status, compaction, and pending override state, sorted by
-`sessionID`. Each `SessionSnapshot` carries:
+execution, status, compaction, pending override state, and session IDs with
+stored overrides (so a forgotten override on an idle or unknown session still
+appears), sorted by `sessionID`. Each `SessionSnapshot` carries:
 
 - identity/state: `sessionID`, optional `title`, `directory`, `parentID`,
   `agent`, `model` (`{ providerID, id, variant? }`), `isSubagent` (`parentID`
@@ -399,9 +494,13 @@ execution, status, compaction, and pending override state, sorted by
 - `compaction`: `active` (compacting set), `startedAt`/`reason` recorded on
   `session.compaction.started`, `attemptPending` (in-flight override/attempt),
   and `pendingModel` (`{ original, compact }` from the pending override map).
-- `idle`: the existing `IdleStatus` fields plus `armedAt` (timer armed time) and
-  `lastRequestAt` (last `context` hook request time when known). `minTokens` is
-  always the live effective floor; unarmed entries omit timer fields.
+- `idle`: the existing `IdleStatus` fields plus `armedAt` (timer armed time),
+  `lastRequestAt` (last `context` hook request time when known), and `reason`
+  (why no timer is armed, when unarmed). `minTokens` is always the live
+  effective floor; unarmed entries omit timer fields. The reason comes from the
+  session's effective settings and owner resolution.
+- `overrideCount`: number of stored overrides for the session's owner (a
+  subagent reports its parent's count).
 - `subagents`: direct running children (`parentID === sessionID`, execution
   started and not ended), each with `sessionID`, optional `title`/`agent`,
   `startedAt`, `elapsedMs`, and its own `idle` snapshot.
@@ -419,7 +518,9 @@ unchanged.
 `session.execution.started/succeeded/failed/interrupted`, `session.created`,
 `session.renamed`, `session.deleted`, and
 `session.compaction.started/ended/failed`, with `kind` set to the event type.
-`idleChanged`, `changed`, and `settingsChanged` keep their existing payloads.
+`idleChanged`, `changed`, and `settingsChanged` keep their existing payloads;
+`overridesChanged` fires on override writes and on deletion of a session that
+had stored overrides.
 
 ## Configuration
 
@@ -429,13 +530,16 @@ Settings layer in precedence order: stored settings file value, then
 otherwise `${XDG_STATE_HOME:-~/.local/state}/opencode/context-watch`. Both
 `readSettings` and validation reuse `resolveOptions` from `src/config.ts`.
 
-The file is read fresh on every context hook, `status`, and `getSettings`
-call, so edits apply without an opencode restart; `ctx.options` changes still
-need a restart, and option problems are logged once at setup. Reading never
-creates the file or directory. The first `setSetting` edit creates the root
-with `mkdir -p`, writes a sibling temp file with mode `0600`, and renames it
-over `settings.json`, preserving other stored keys. Canonical resolved values
-are persisted (`warnPercent` as a normalized fraction).
+The file is read fresh on every context hook, `status`, `getSettings`,
+`getSessionSettings`, and session-override call, so edits apply without an
+opencode restart; `ctx.options` changes still need a restart, and option
+problems are logged once at setup. Reading never creates the file or directory.
+The first `setSetting` or override write creates the root with `mkdir -p`,
+writes a sibling temp file with mode `0600`, and renames it over `settings.json`,
+preserving other stored keys (including the top-level `sessionOverrides`
+object). Canonical resolved values are persisted (`warnPercent` as a normalized
+fraction). Stored overrides are validated with `validateSetting` and invalid
+entries are logged and ignored without affecting globals or other sessions.
 
 A missing file is silent. A malformed file logs `[context-watch]` and falls
 back; an invalid stored key logs and falls back to its `ctx.options` value then
@@ -449,7 +553,10 @@ finite number `>= 0`, `idleCompactMinTokens` as a finite number `>= 0`, and
 `idleCompactByModel` as an object mapping
 `"providerID/id"` to finite numbers `>= 0` (non-objects and arrays rejected;
 keys canonicalized by trimming and splitting on the first `/`), and returns a
-stable error without writing for an invalid key or value.
+stable error without writing for an invalid key or value. Session overrides use
+the same validation, keyed by a non-empty session ID under
+`sessionOverrides`; reset calls accept only a known setting key (or the whole
+session ID) and never treat `null` as reset.
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -534,13 +641,20 @@ toggle, failed-compaction no-retry, and the no-continue compact-model path.
 Never hand-edit or delete it here. Change it centrally and run
 `./sync.sh push typescript opencode-context-watch`.
 
-`tests/subagent.test.ts` covers parentID detection and lookup caching;
-`tests/plugin.test.ts` covers `compactSubagents` warning and tool gates, live
-toggling, fallback, cache clearing on deletion, and the `snapshot` RPC
-(metadata, context, state, compaction, pending override, activity events).
-`tests/idle.test.ts` also covers snapshot idle timers, unarmed request times,
-running subagents with child idle state, and in-flight compaction attempt
-snapshots. `tests/rpc.test.ts` pins the snapshot and activityChanged schemas
-and the unchanged `idleStatus` output shape. A two-turn live run should
+`tests/subagent.test.ts` covers parentID detection, owner walking (nested
+chains, failing parents, cycles), and lookup caching; `tests/settings.test.ts`
+covers session-override storage, validation, null values, resets, and deletion
+cleanup; `tests/plugin.test.ts` covers
+`compactSubagents` warning and tool gates, live toggling, fallback, cache
+clearing on deletion, session-override RPCs (set/read/reset, per-session
+isolation, nested subagent inheritance, by-model global resolution, change
+events, deletion cleanup), and the `snapshot` RPC (metadata, context, state,
+compaction, pending override, `overrideCount`, no-timer reason, activity
+events). `tests/idle.test.ts` also covers snapshot idle timers, unarmed request
+times, running subagents with child idle state, in-flight compaction attempt
+snapshots, pre-arm subagent gating, and timer re-evaluation when a global
+setting or session override changes. `tests/rpc.test.ts` pins the snapshot,
+override, and activityChanged schemas and the unchanged `idleStatus` output
+shape. A two-turn live run should
 echo a unique marker from a `message` template with `warnPercent` set low
 enough to always fire.
