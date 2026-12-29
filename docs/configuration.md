@@ -34,6 +34,58 @@ Either warning check can turn the warning on. Turn one off with `null`. If the m
 
 `rearmPercent` and `rearmTokens` only control how often the warning is logged. They never stop the warning itself.
 
+## Per-session overrides
+
+Any setting in the table can be overridden for one session ID. The override
+applies to that session and all of its subagents, including nested subagents;
+every other session keeps the global values. Subagents do not have overrides of
+their own: reads resolve to the top-level ancestor session and report its ID,
+title, and override count.
+
+Overrides live under a top-level `sessionOverrides` object in the same
+`settings.json`:
+
+```json
+{
+  "sessionOverrides": {
+    "ses_abc123": {
+      "idleCompactMinutes": 2,
+      "idleCompactSubagents": true,
+      "warnTokens": null
+    }
+  }
+}
+```
+
+Values are validated with the same rules as global settings. `null` is a real
+stored value for `warnTokens`, `warnPercent`, and `compactModel` (it turns that
+check or model switch off); it is not a reset. Use the reset calls below to
+remove an override. Editing the file directly works because it is read fresh on
+every request.
+
+The `context-watch` RPC exposes the same operations:
+
+| Method | Input | What it does |
+| --- | --- | --- |
+| `getSessionSettings` | `{ sessionID }` | Returns `overrides`, `overrideCount`, the session's `global` settings after by-model resolution (`idleCompactMinutes` is the by-model value when the session's model has one, else the general minutes), `effective` values, and for a subagent the `ownerSessionID`, `ownerTitle`, and `isSubagent`. Works without a snapshot. |
+| `setSessionOverride` | `{ sessionID, key, value }` | Validates and stores one override key for that session ID. |
+| `resetSessionOverride` | `{ sessionID, key }` | Removes one override key. |
+| `resetSessionAllOverrides` | `{ sessionID }` | Removes every override for that session ID. |
+
+Setting an override through a running OpenCode 2 server (the port and password
+are in the server's `service.json`):
+
+```sh
+curl -X POST "$OPENCODE_URL/api/rpc/context-watch/setSessionOverride?location[directory]=$PWD" \
+  -u "opencode:$OPENCODE_PASSWORD" \
+  -H 'content-type: application/json' \
+  -d '{"input":{"sessionID":"ses_abc123","key":"idleCompactSubagents","value":true}}'
+```
+
+Successful changes emit `overridesChanged` with
+`{ sessionID, overrides, count }`. Deleting a session removes its stored
+overrides and emits the same event with empty overrides and count `0`.
+
 ## When a value is wrong
 
 A bad value falls back to the next source in the list above. The other settings still apply. The plugin writes one `[context-watch]` line per problem to the OpenCode service log, naming the key and what is wrong. Unknown keys in the settings file are ignored.
@@ -44,4 +96,8 @@ Timers are kept in memory only. Restarting OpenCode drops any armed idle timer, 
 
 The wait counts from when the last model request was sent, not from when the turn ended. If a turn runs past the wait but the prompt cache is still alive, the session compacts as soon as the turn ends. If the cache has expired by then, it does not compact. A running background shell or subagent does not delay it. Only activity in the session itself cancels the timer.
 
-The sidebar and `idleStatus` report the effective floor as `minTokens` whether a timer armed or not. Changing `idleCompactMinTokens` at runtime cancels armed timers whose tracked context is below the new floor; timers still at or above it keep their deadline. Lowering the floor does not arm already-ended sessions; the next turn end arms normally.
+The wait is deliberately shorter than the prompt-cache lifetime. Resuming a session after its cache has expired re-sends the whole context as uncached input, which is expensive on a large old context, including when a subagent is resumed. Compacting while the cache is warm avoids that bill, so `"auto"` waits 90% of the model's `cache.ttl` (or 4 minutes when the model has none), and a timer whose cache has already expired is not armed or re-armed.
+
+A subagent timer is never armed while `idleCompactSubagents` is off. A subagent that ended a turn above the floor while the gate was off is remembered as deferred; when a global setting or a session override turns the gate on, it is armed at once if its prompt cache is still alive. A parent session's `idleCompactSubagents` override therefore works for subagents that were already idle. Changing a timeout or override re-evaluates armed timers: a zero timeout cancels the timer, a new timeout moves the deadline from the original request, and a per-model change applies only to matching sessions. Lowering `idleCompactMinTokens` does not arm already-ended sessions; the next turn end arms normally.
+
+The sidebar and `idleStatus` report the effective floor as `minTokens` whether a timer armed or not. Snapshot `idle` entries also carry a `reason` when unarmed: `Idle Compact is off`, `Off for subagents`, `Below the 200k minimum`, `Session is busy`, or `No timer. The next turn can start one.`

@@ -15,7 +15,14 @@ import { join } from "node:path";
 import {
 	DEFAULT_SETTINGS,
 	type SettingValidation,
+	readSessionOverrides,
 	readSettings,
+	readSettingsState,
+	removeSessionOverrides,
+	resetAllSessionOverrides,
+	resetSessionOverride,
+	sessionOverrideSessionIDs,
+	setSessionOverride,
 	setSetting,
 	settingsFile,
 	stateHome,
@@ -807,5 +814,145 @@ describe("setSetting", () => {
 			error: "verbose must be a boolean",
 		});
 		expect(readFileSync(settingsFile(), "utf8")).toBe(before);
+	});
+});
+
+describe("session overrides storage", () => {
+	test("stores one key under its session ID without touching globals", () => {
+		expect(setSessionOverride("ses_1", "warnPercent", null)).toEqual({
+			ok: true,
+		});
+		expect(setSessionOverride("ses_1", "idleCompactMinutes", 7)).toEqual({
+			ok: true,
+		});
+		expect(setSessionOverride("ses_2", "verbose", true)).toEqual({ ok: true });
+		expect(JSON.parse(readFileSync(settingsFile(), "utf8"))).toEqual({
+			sessionOverrides: {
+				ses_1: { warnPercent: null, idleCompactMinutes: 7 },
+				ses_2: { verbose: true },
+			},
+		});
+		expect(readSettings(undefined)).toEqual(DEFAULT_SETTINGS);
+		const state = readSettingsState(undefined);
+		expect(state.overrides).toEqual({
+			ses_1: { warnPercent: null, idleCompactMinutes: 7 },
+			ses_2: { verbose: true },
+		});
+		expect(readSessionOverrides("ses_1")).toEqual({
+			warnPercent: null,
+			idleCompactMinutes: 7,
+		});
+		expect(readSessionOverrides("missing")).toEqual({});
+		expect(sessionOverrideSessionIDs().sort()).toEqual(["ses_1", "ses_2"]);
+	});
+
+	test("null stays a stored override until reset", () => {
+		expect(setSessionOverride("ses_1", "warnTokens", null)).toEqual({
+			ok: true,
+		});
+		expect(setSessionOverride("ses_1", "compactModel", null)).toEqual({
+			ok: true,
+		});
+		expect(readSessionOverrides("ses_1")).toEqual({
+			warnTokens: null,
+			compactModel: null,
+		});
+		expect(resetSessionOverride("ses_1", "warnTokens")).toEqual({ ok: true });
+		expect(readSessionOverrides("ses_1")).toEqual({ compactModel: null });
+		expect(readSessionOverrides("ses_1")).not.toHaveProperty("warnTokens");
+	});
+
+	test("reset one and reset all drop empty containers", () => {
+		expect(setSessionOverride("ses_1", "verbose", true)).toEqual({ ok: true });
+		expect(setSessionOverride("ses_1", "sidebar", false)).toEqual({
+			ok: true,
+		});
+		expect(setSessionOverride("ses_2", "verbose", true)).toEqual({ ok: true });
+		expect(resetSessionOverride("ses_1", "verbose")).toEqual({ ok: true });
+		expect(readSessionOverrides("ses_1")).toEqual({ sidebar: false });
+		expect(resetSessionOverride("ses_1", "sidebar")).toEqual({ ok: true });
+		expect(readSessionOverrides("ses_1")).toEqual({});
+		expect(JSON.parse(readFileSync(settingsFile(), "utf8"))).toEqual({
+			sessionOverrides: { ses_2: { verbose: true } },
+		});
+		expect(resetAllSessionOverrides("ses_2")).toEqual({ ok: true });
+		expect(JSON.parse(readFileSync(settingsFile(), "utf8"))).toEqual({});
+		expect(sessionOverrideSessionIDs()).toEqual([]);
+	});
+
+	test("resets for missing sessions and keys are no-ops without writing", () => {
+		expect(resetSessionOverride("ses_1", "verbose")).toEqual({ ok: true });
+		expect(resetAllSessionOverrides("ses_1")).toEqual({ ok: true });
+		expect(removeSessionOverrides("ses_1")).toBe(false);
+		expect(existsSync(settingsFile())).toBe(false);
+		expect(setSessionOverride("ses_1", "verbose", true)).toEqual({ ok: true });
+		const before = readFileSync(settingsFile(), "utf8");
+		expect(resetSessionOverride("ses_1", "sidebar")).toEqual({ ok: true });
+		expect(readFileSync(settingsFile(), "utf8")).toBe(before);
+	});
+
+	test("invalid session IDs and values fail without writing", () => {
+		expect(setSessionOverride("", "verbose", true)).toEqual({
+			ok: false,
+			error: "sessionID must be a non-empty string",
+		});
+		expect(setSessionOverride("  ", "verbose", true)).toEqual({
+			ok: false,
+			error: "sessionID must be a non-empty string",
+		});
+		expect(setSessionOverride("ses_1", "bogus", true)).toEqual({
+			ok: false,
+			error: 'unknown setting "bogus"',
+		});
+		expect(setSessionOverride("ses_1", "idleCompactMinutes", -1)).toEqual({
+			ok: false,
+			error:
+				'idleCompactMinutes must be "auto" or a number greater than or equal to 0',
+		});
+		expect(resetSessionOverride("ses_1", "bogus")).toEqual({
+			ok: false,
+			error: 'unknown setting "bogus"',
+		});
+		expect(resetAllSessionOverrides("")).toEqual({
+			ok: false,
+			error: "sessionID must be a non-empty string",
+		});
+		expect(existsSync(stateHome())).toBe(false);
+	});
+
+	test("removeSessionOverrides deletes one session and reports whether it changed", () => {
+		expect(setSessionOverride("ses_1", "verbose", true)).toEqual({ ok: true });
+		expect(setSessionOverride("ses_2", "verbose", false)).toEqual({
+			ok: true,
+		});
+		expect(removeSessionOverrides("ses_1")).toBe(true);
+		expect(readSessionOverrides("ses_1")).toEqual({});
+		expect(readSessionOverrides("ses_2")).toEqual({ verbose: false });
+		expect(removeSessionOverrides("ses_1")).toBe(false);
+		expect(removeSessionOverrides("ses_2")).toBe(true);
+		expect(JSON.parse(readFileSync(settingsFile(), "utf8"))).toEqual({});
+	});
+
+	test("invalid stored override entries are dropped while valid ones survive", () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			writeRaw(
+				JSON.stringify({
+					sessionOverrides: {
+						ses_1: { warnPercent: 200, verbose: true, bogus: 1 },
+						ses_2: "not-an-object",
+						"": { verbose: true },
+						ses_3: { thresholdCompact: false },
+					},
+				}),
+			);
+			expect(readSettingsState(undefined).overrides).toEqual({
+				ses_1: { verbose: true },
+				ses_3: { thresholdCompact: false },
+			});
+			expect(error).toHaveBeenCalled();
+		} finally {
+			error.mockRestore();
+		}
 	});
 });

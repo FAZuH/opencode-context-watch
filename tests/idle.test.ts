@@ -343,6 +343,22 @@ function makeFake(fix: Fix = {}) {
 			await handlers.setSetting?.({ key, value });
 			await flush();
 		},
+		setOverride: async (sessionID: string, key: string, value: unknown) => {
+			const result = await handlers.setSessionOverride?.({
+				sessionID,
+				key,
+				value,
+			});
+			await flush();
+			return result;
+		},
+		resetOverride: async (sessionID: string, key?: string) => {
+			const result = key
+				? await handlers.resetSessionOverride?.({ sessionID, key })
+				: await handlers.resetSessionAllOverrides?.({ sessionID });
+			await flush();
+			return result;
+		},
 		aborted: () => abortSignal?.aborted === true,
 		setCompactError: (error: unknown) => {
 			compactError = error;
@@ -746,14 +762,28 @@ describe("idle auto-compaction", () => {
 		expect(fake.calls.compact).toEqual([{ sessionID: "subagent" }]);
 	});
 
-	test("the live idleCompactSubagents toggle is read at timer fire", async () => {
+	test("a subagent timer is not armed while the gate is off and arms when the setting turns on", async () => {
 		const fake = await start({
+			rpc: true,
 			options: { idleCompactMinutes: 5, idleCompactSubagents: false },
 			sessions: [withRecord("subagent", { parentID: "parent-1" })],
 		});
 		await schedule(fake, "subagent");
+		expect(await fake.idleStatus("subagent")).toEqual({
+			ok: true,
+			idle: { armed: false, minTokens: 200_000 },
+		});
 		await fake.advance(2 * MINUTE);
-		expect(writeSetting("idleCompactSubagents", true)).toEqual({ ok: true });
+		expect(fake.calls.compact).toEqual([]);
+		await fake.writeSetting("idleCompactSubagents", true);
+		expect(await fake.idleStatus("subagent")).toMatchObject({
+			ok: true,
+			idle: {
+				armed: true,
+				minutes: 5,
+				deadline: BASE + 5 * MINUTE,
+			},
+		});
 		await fake.advance(3 * MINUTE);
 		expect(fake.calls.compact).toEqual([{ sessionID: "subagent" }]);
 	});
@@ -1542,6 +1572,92 @@ describe("live settings changes re-evaluate armed timers", () => {
 		expect(fake.calls.compact).toEqual([]);
 	});
 
+	test("a session override turning on idleCompactSubagents arms an already-idle subagent", async () => {
+		const fake = await start({
+			rpc: true,
+			options: { idleCompactMinutes: 5, idleCompactSubagents: false },
+			sessions: [
+				withRecord("parent-a"),
+				withRecord("parent-b"),
+				withRecord("child-a", { parentID: "parent-a" }),
+				withRecord("child-b", { parentID: "parent-b" }),
+			],
+		});
+		await schedule(fake, "child-a");
+		await schedule(fake, "child-b");
+		await fake.advance(2 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+		expect(
+			await fake.setOverride("parent-a", "idleCompactSubagents", true),
+		).toEqual({ ok: true });
+		expect(await fake.idleStatus("child-a")).toMatchObject({
+			ok: true,
+			idle: {
+				armed: true,
+				minutes: 5,
+				deadline: BASE + 5 * MINUTE,
+				remainingMs: 3 * MINUTE,
+			},
+		});
+		expect(await fake.idleStatus("child-b")).toEqual({
+			ok: true,
+			idle: OFF,
+		});
+		await fake.advance(3 * MINUTE);
+		expect(compactedIds(fake)).toEqual(["child-a"]);
+	});
+
+	test("a session override idleCompactMinutes of 0 cancels only that session's timer", async () => {
+		const fake = await start({
+			rpc: true,
+			options: { idleCompactMinutes: 10 },
+			sessions: [withRecord("s1"), withRecord("s2")],
+		});
+		await schedule(fake, "s1");
+		await schedule(fake, "s2");
+		await fake.advance(2 * MINUTE);
+		expect(await fake.setOverride("s1", "idleCompactMinutes", 0)).toEqual({
+			ok: true,
+		});
+		expect(await fake.idleStatus("s1")).toEqual({ ok: true, idle: OFF });
+		expect(await fake.idleStatus("s2")).toMatchObject({
+			ok: true,
+			idle: { armed: true, minutes: 10 },
+		});
+		await fake.advance(8 * MINUTE);
+		expect(compactedIds(fake)).toEqual(["s2"]);
+	});
+
+	test("resetting a session override lets the next turn arm from global settings", async () => {
+		const fake = await start({
+			rpc: true,
+			options: { idleCompactMinutes: 10 },
+			sessions: [withRecord("s1")],
+		});
+		await schedule(fake, "s1");
+		await fake.advance(MINUTE);
+		expect(await fake.setOverride("s1", "idleCompactMinutes", 0)).toEqual({
+			ok: true,
+		});
+		expect(await fake.idleStatus("s1")).toEqual({ ok: true, idle: OFF });
+		expect(await fake.resetOverride("s1", "idleCompactMinutes")).toEqual({
+			ok: true,
+		});
+		await fake.context("s1");
+		await fake.emit(stepEnded("s1", highTokens()));
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect(await fake.idleStatus("s1")).toMatchObject({
+			ok: true,
+			idle: {
+				armed: true,
+				minutes: 10,
+				deadline: BASE + 11 * MINUTE,
+			},
+		});
+		await fake.advance(10 * MINUTE);
+		expect(compactedIds(fake)).toEqual(["s1"]);
+	});
+
 	test("an unresolvable model with a per-model map leaves the armed timer unchanged", async () => {
 		const fake = await start({
 			rpc: true,
@@ -1733,12 +1849,14 @@ describe("snapshot idle and subagent state", () => {
 		expect(find(await fake.snapshot(), "s1")?.idle).toEqual({
 			armed: false,
 			minTokens: 200_000,
+			reason: "Below the 200k minimum",
 		});
 		await fake.context("s1");
 		expect(find(await fake.snapshot(), "s1")?.idle).toEqual({
 			armed: false,
 			minTokens: 200_000,
 			lastRequestAt: BASE,
+			reason: "Below the 200k minimum",
 		});
 	});
 
@@ -1768,7 +1886,12 @@ describe("snapshot idle and subagent state", () => {
 				agent: "explore",
 				startedAt: BASE,
 				elapsedMs: 2 * MINUTE,
-				idle: { armed: false, minTokens: 200_000, lastRequestAt: BASE },
+				idle: {
+					armed: false,
+					minTokens: 200_000,
+					lastRequestAt: BASE,
+					reason: "Off for subagents",
+				},
 			},
 		]);
 		expect(child).toMatchObject({
@@ -1816,7 +1939,11 @@ describe("snapshot idle and subagent state", () => {
 		await fake.emit(stepEnded("s1", highTokens()));
 		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
 		const s1 = find(await fake.snapshot(), "s1");
-		expect(s1?.idle).toEqual({ armed: false, minTokens: 200_000 });
+		expect(s1?.idle).toEqual({
+			armed: false,
+			minTokens: 200_000,
+			reason: "No timer. The next turn can start one.",
+		});
 		expect(s1?.compaction).toEqual({ active: false, attemptPending: false });
 		expect(s1?.context.tokens).toBe(200_000);
 	});

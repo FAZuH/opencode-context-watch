@@ -1,5 +1,6 @@
-/** Cached parentID lookup to identify subagent sessions. */
+/** Cached parentID lookup to identify subagent sessions and their owner. */
 
+import { type SessionMetadata, metadataFrom } from "./snapshot";
 import type { SessionCommands } from "./types";
 
 const parentIDOf = (value: unknown): string | undefined => {
@@ -31,8 +32,17 @@ const hasSessionRecord = (response: unknown): boolean => {
 	return true;
 };
 
+export interface SessionOwner {
+	ownerID: string;
+	isSubagent: boolean;
+}
+
 export interface SubagentResolver {
 	isSubagent(sessionID: string): Promise<boolean>;
+	/** Session metadata from one cached session.get lookup. */
+	info(sessionID: string): Promise<SessionMetadata | undefined>;
+	/** Walk parentID to the primary session that owns this session's overrides. */
+	ownerOf(sessionID: string): Promise<SessionOwner>;
 	forget(sessionID: string): void;
 	clear(): void;
 }
@@ -40,29 +50,52 @@ export interface SubagentResolver {
 export function createSubagentResolver(
 	session: SessionCommands,
 ): SubagentResolver {
-	const cache = new Map<string, boolean>();
+	const cache = new Map<string, SessionMetadata>();
 	const sessionEpochs = new Map<string, number>();
 	let clearEpoch = 0;
 	const tokenOf = (sessionID: string): string =>
 		`${clearEpoch}:${sessionEpochs.get(sessionID) ?? 0}`;
 
+	const infoOf = async (
+		sessionID: string,
+	): Promise<SessionMetadata | undefined> => {
+		if (!sessionID) return undefined;
+		const cached = cache.get(sessionID);
+		if (cached !== undefined) return cached;
+		if (typeof session.get !== "function") return undefined;
+		const token = tokenOf(sessionID);
+		try {
+			const response = await session.get({ sessionID });
+			if (!hasSessionRecord(response)) return undefined;
+			const info = metadataFrom(response);
+			if (tokenOf(sessionID) !== token) return info;
+			cache.set(sessionID, info);
+			return info;
+		} catch {
+			return undefined;
+		}
+	};
+
 	return {
 		async isSubagent(sessionID: string): Promise<boolean> {
-			if (!sessionID) return false;
-			const cached = cache.get(sessionID);
-			if (cached !== undefined) return cached;
-			if (typeof session.get !== "function") return false;
-			const token = tokenOf(sessionID);
-			try {
-				const response = await session.get({ sessionID });
-				if (!hasSessionRecord(response)) return false;
-				const subagent = sessionParentID(response) !== undefined;
-				if (tokenOf(sessionID) !== token) return subagent;
-				cache.set(sessionID, subagent);
-				return subagent;
-			} catch {
-				return false;
+			const info = await infoOf(sessionID);
+			return info?.parentID !== undefined;
+		},
+		info: infoOf,
+		async ownerOf(sessionID: string): Promise<SessionOwner> {
+			let current = sessionID;
+			let isSubagent = false;
+			const seen = new Set<string>();
+			for (let depth = 0; depth < 16; depth++) {
+				if (!current || seen.has(current)) break;
+				seen.add(current);
+				const info = await infoOf(current);
+				const parentID = info?.parentID;
+				if (!parentID) break;
+				isSubagent = true;
+				current = parentID;
 			}
+			return { ownerID: current, isSubagent };
 		},
 		forget(sessionID: string): void {
 			cache.delete(sessionID);

@@ -15,11 +15,25 @@ import {
 	warningMessage,
 	warningNotice,
 } from "./context";
-import { isBusyStatus, startIdleAutoCompact } from "./idle";
+import {
+	effectiveIdleMinutes,
+	idleNoTimerReason,
+	isBusyStatus,
+	startIdleAutoCompact,
+} from "./idle";
 import { Contract } from "./rpc";
 import {
 	type ContextWatchSettings,
+	type SessionOverrides,
+	applyOverrides,
+	readSessionOverrides,
 	readSettings,
+	readSettingsState,
+	removeSessionOverrides,
+	resetAllSessionOverrides,
+	resetSessionOverride,
+	sessionOverrideSessionIDs,
+	setSessionOverride as writeSessionOverride,
 	setSetting as writeSetting,
 } from "./settings";
 import {
@@ -38,6 +52,7 @@ import {
 import { type ContextStatus, contextStatus } from "./status";
 import { createSubagentResolver } from "./subagent";
 import type {
+	ModelRef,
 	PluginContext,
 	Registration,
 	RpcRegistration,
@@ -119,12 +134,16 @@ export default {
 		>();
 		const lastStepAt = new Map<string, number>();
 		let rpc: RpcRegistration | undefined;
+		const subagents = createSubagentResolver(ctx.session);
 		const idle = await startIdleAutoCompact({
 			ctx,
 			compacting,
 			pending: pendingOverrides,
 			compactAttempting,
-			getSettings: () => readSettings(ctx.options),
+			getSettings: (sessionID) =>
+				sessionID
+					? effectiveSettingsSync(sessionID)
+					: readSettings(ctx.options),
 			onChange: (sessionID, status) => {
 				void rpc?.events
 					.emit("idleChanged", { sessionID, idle: status })
@@ -133,10 +152,9 @@ export default {
 					});
 			},
 		});
-		const subagents = createSubagentResolver(ctx.session);
 
 		const statusOf = async (sessionID: string) => {
-			const settings = readSettings(ctx.options);
+			const settings = await effectiveSettingsFor(sessionID);
 			const window = await windowOf(sessionID, settings);
 			const bands = settings.thresholdCompact
 				? settings
@@ -202,6 +220,109 @@ export default {
 			}
 		};
 
+		interface ResolvedSession {
+			ownerID: string;
+			isSubagent: boolean;
+			ownerTitle?: string;
+			model?: ModelRef;
+		}
+		const resolvedSessions = new Map<string, ResolvedSession>();
+
+		const resolveSession = async (
+			sessionID: string,
+		): Promise<ResolvedSession> => {
+			const cached = resolvedSessions.get(sessionID);
+			if (cached) return cached;
+			let owner = { ownerID: sessionID, isSubagent: false };
+			try {
+				owner = await subagents.ownerOf(sessionID);
+			} catch {}
+			const info = await subagents.info(sessionID);
+			const ownerInfo =
+				owner.ownerID === sessionID
+					? info
+					: await subagents.info(owner.ownerID);
+			const resolved: ResolvedSession = {
+				ownerID: owner.ownerID,
+				isSubagent: owner.isSubagent,
+				...(ownerInfo?.title !== undefined
+					? { ownerTitle: ownerInfo.title }
+					: sessionMeta.get(owner.ownerID)?.title !== undefined
+						? { ownerTitle: sessionMeta.get(owner.ownerID)?.title }
+						: {}),
+				...(info?.model !== undefined ? { model: info.model } : {}),
+			};
+			if (info !== undefined || owner.isSubagent) {
+				resolvedSessions.set(sessionID, resolved);
+			}
+			return resolved;
+		};
+
+		const modelOf = (
+			sessionID: string,
+			resolved: ResolvedSession | undefined,
+		): ModelRef | undefined =>
+			resolved?.model ?? sessionMeta.get(sessionID)?.model;
+
+		const globalForModel = (
+			global: ContextWatchSettings,
+			model: ModelRef | undefined,
+		): ContextWatchSettings => {
+			if (Object.keys(global.idleCompactByModel).length === 0) return global;
+			const minutes = effectiveIdleMinutes(global, model);
+			return minutes === global.idleCompactMinutes
+				? global
+				: { ...global, idleCompactMinutes: minutes };
+		};
+
+		/** Overrides beat global; a session's idleCompactMinutes beats by-model. */
+		const applySessionOverrides = (
+			global: ContextWatchSettings,
+			overrides: SessionOverrides,
+		): ContextWatchSettings => {
+			const effective = applyOverrides(global, overrides);
+			return Object.hasOwn(overrides, "idleCompactMinutes")
+				? { ...effective, idleCompactByModel: {} }
+				: effective;
+		};
+
+		const effectiveSettingsSync = (sessionID: string): ContextWatchSettings => {
+			const state = readSettingsState(ctx.options);
+			if (Object.keys(state.overrides).length === 0) return state.global;
+			const resolved = resolvedSessions.get(sessionID);
+			const ownerID = resolved?.ownerID ?? sessionID;
+			return applySessionOverrides(
+				state.global,
+				state.overrides[ownerID] ?? {},
+			);
+		};
+
+		const effectiveSettingsFor = async (
+			sessionID: string,
+		): Promise<ContextWatchSettings> => {
+			const state = readSettingsState(ctx.options);
+			if (Object.keys(state.overrides).length === 0) return state.global;
+			const resolved = await resolveSession(sessionID);
+			return applySessionOverrides(
+				state.global,
+				state.overrides[resolved.ownerID] ?? {},
+			);
+		};
+
+		const resolveOwnerIfNeeded = async (sessionID: string): Promise<void> => {
+			if (Object.keys(readSettingsState(ctx.options).overrides).length === 0) {
+				return;
+			}
+			await resolveSession(sessionID);
+		};
+
+		const resolveTrackedSessions = async (): Promise<void> => {
+			if (Object.keys(readSettingsState(ctx.options).overrides).length === 0) {
+				return;
+			}
+			for (const id of idle.trackedSessions()) await resolveSession(id);
+		};
+
 		const trackedSessionIDs = (): string[] => {
 			const ids = new Set<string>([
 				...sessionMeta.keys(),
@@ -215,6 +336,7 @@ export default {
 				...compactAttempting,
 				...pendingOverrides.keys(),
 				...compactionMeta.keys(),
+				...sessionOverrideSessionIDs(),
 			]);
 			return [...ids];
 		};
@@ -226,13 +348,46 @@ export default {
 			const now = Date.now();
 			const ids = trackedSessionIDs().sort(compareIDs);
 			const metadata = new Map<string, SessionMetadata>();
+			const resolvedMap = new Map<string, ResolvedSession>();
+			const snapshotState = readSettingsState(ctx.options);
+			const hasOverrides = Object.keys(snapshotState.overrides).length > 0;
 			for (const sessionID of ids) {
 				try {
 					metadata.set(sessionID, await metadataFor(sessionID));
 				} catch {
 					metadata.set(sessionID, {});
 				}
+				if (hasOverrides) {
+					try {
+						resolvedMap.set(sessionID, await resolveSession(sessionID));
+					} catch {}
+				}
 			}
+			const idleSnapshotFor = (sessionID: string, isSubagent: boolean) => {
+				const base = idle.snapshot(sessionID);
+				if (base.armed) return base;
+				const resolved = resolvedMap.get(sessionID);
+				const ownerID = resolved?.ownerID ?? sessionID;
+				const settings = applySessionOverrides(
+					snapshotState.global,
+					snapshotState.overrides[ownerID] ?? {},
+				);
+				const meta = metadata.get(sessionID) ?? {};
+				const stateName = stateOf(sessionID);
+				return {
+					...base,
+					reason: idleNoTimerReason({
+						settings,
+						model: meta.model ?? modelOf(sessionID, resolved),
+						isSubagent,
+						busy:
+							stateName === "busy" ||
+							stateName === "retry" ||
+							stateName === "compacting",
+						contextTokens: idle.contextTokens(sessionID),
+					}),
+				};
+			};
 			const sessions: SessionSnapshot[] = [];
 			for (const sessionID of ids) {
 				try {
@@ -258,7 +413,7 @@ export default {
 							...(child.agent !== undefined ? { agent: child.agent } : {}),
 							startedAt,
 							elapsedMs: Math.max(0, now - startedAt),
-							idle: idle.snapshot(childID),
+							idle: idleSnapshotFor(childID, true),
 						});
 					}
 					const compMeta = compactionMeta.get(sessionID);
@@ -268,6 +423,10 @@ export default {
 						await statusOf(sessionID),
 						lastStepAt.get(sessionID),
 					);
+					const resolved = resolvedMap.get(sessionID);
+					const overrideCount = Object.keys(
+						readSessionOverrides(resolved?.ownerID ?? sessionID),
+					).length;
 					sessions.push({
 						sessionID,
 						...(meta.title !== undefined ? { title: meta.title } : {}),
@@ -299,7 +458,8 @@ export default {
 									}
 								: {}),
 						},
-						idle: idle.snapshot(sessionID),
+						idle: idleSnapshotFor(sessionID, isSubagent),
+						overrideCount,
 						subagents,
 					});
 				} catch (err) {
@@ -344,6 +504,20 @@ export default {
 			}
 		};
 
+		const emitOverridesChanged = async (sessionID: string) => {
+			if (!rpc) return;
+			const overrides = readSessionOverrides(sessionID);
+			try {
+				await rpc.events.emit("overridesChanged", {
+					sessionID,
+					overrides,
+					count: Object.keys(overrides).length,
+				});
+			} catch (err) {
+				console.error(`${PREFIX} overrides event failed:`, err);
+			}
+		};
+
 		if (typeof ctx.rpc?.register === "function") {
 			try {
 				rpc = await ctx.rpc.register(Contract, {
@@ -359,6 +533,7 @@ export default {
 							(input as { sessionID?: unknown } | undefined)?.sessionID ?? "",
 						);
 						if (!sessionID) return { ok: false };
+						await resolveOwnerIfNeeded(sessionID);
 						return { ok: true, idle: idle.status(sessionID) };
 					},
 					snapshot: async () => buildSnapshot(),
@@ -366,7 +541,10 @@ export default {
 					setSetting: async (input: unknown) => {
 						const raw = input as { key?: unknown; value?: unknown } | undefined;
 						const result = writeSetting(raw?.key, raw?.value);
-						if (result.ok) await idle.onSettingsChanged();
+						if (result.ok) {
+							await resolveTrackedSessions();
+							await idle.onSettingsChanged();
+						}
 						if (result.ok && rpc) {
 							try {
 								await rpc.events.emit("settingsChanged", {
@@ -375,6 +553,100 @@ export default {
 							} catch (err) {
 								console.error(`${PREFIX} settings event failed:`, err);
 							}
+						}
+						return result;
+					},
+					getSessionSettings: async (input: unknown) => {
+						const raw = input as { sessionID?: unknown } | undefined;
+						const sessionID =
+							typeof raw?.sessionID === "string" ? raw.sessionID : "";
+						if (!sessionID) {
+							return {
+								ok: false,
+								error: "sessionID must be a non-empty string",
+							};
+						}
+						const resolved = await resolveSession(sessionID);
+						const state = readSettingsState(ctx.options);
+						const overrides = state.overrides[resolved.ownerID] ?? {};
+						const model = modelOf(sessionID, resolved);
+						const ownerTitle =
+							sessionMeta.get(resolved.ownerID)?.title ?? resolved.ownerTitle;
+						const resolvedGlobal = globalForModel(state.global, model);
+						return {
+							ok: true,
+							sessionID,
+							ownerSessionID: resolved.ownerID,
+							...(ownerTitle !== undefined ? { ownerTitle } : {}),
+							isSubagent: resolved.isSubagent,
+							overrides,
+							overrideCount: Object.keys(overrides).length,
+							global: resolvedGlobal,
+							effective: applySessionOverrides(resolvedGlobal, overrides),
+						};
+					},
+					setSessionOverride: async (input: unknown) => {
+						const raw = input as
+							| { sessionID?: unknown; key?: unknown; value?: unknown }
+							| undefined;
+						const sessionID =
+							typeof raw?.sessionID === "string" ? raw.sessionID : "";
+						if (!sessionID) {
+							return {
+								ok: false,
+								error: "sessionID must be a non-empty string",
+							};
+						}
+						const resolved = await resolveSession(sessionID);
+						const result = writeSessionOverride(
+							resolved.ownerID,
+							raw?.key,
+							raw?.value,
+						);
+						if (result.ok) {
+							await resolveTrackedSessions();
+							await idle.onSettingsChanged();
+							await emitOverridesChanged(resolved.ownerID);
+						}
+						return result;
+					},
+					resetSessionOverride: async (input: unknown) => {
+						const raw = input as
+							| { sessionID?: unknown; key?: unknown }
+							| undefined;
+						const sessionID =
+							typeof raw?.sessionID === "string" ? raw.sessionID : "";
+						if (!sessionID) {
+							return {
+								ok: false,
+								error: "sessionID must be a non-empty string",
+							};
+						}
+						const resolved = await resolveSession(sessionID);
+						const result = resetSessionOverride(resolved.ownerID, raw?.key);
+						if (result.ok) {
+							await resolveTrackedSessions();
+							await idle.onSettingsChanged();
+							await emitOverridesChanged(resolved.ownerID);
+						}
+						return result;
+					},
+					resetSessionAllOverrides: async (input: unknown) => {
+						const raw = input as { sessionID?: unknown } | undefined;
+						const sessionID =
+							typeof raw?.sessionID === "string" ? raw.sessionID : "";
+						if (!sessionID) {
+							return {
+								ok: false,
+								error: "sessionID must be a non-empty string",
+							};
+						}
+						const resolved = await resolveSession(sessionID);
+						const result = resetAllSessionOverrides(resolved.ownerID);
+						if (result.ok) {
+							await resolveTrackedSessions();
+							await idle.onSettingsChanged();
+							await emitOverridesChanged(resolved.ownerID);
 						}
 						return result;
 					},
@@ -529,7 +801,16 @@ export default {
 							runningSince.delete(sessionID);
 							outcomes.delete(sessionID);
 							subagents.forget(sessionID);
+							for (const [id, resolved] of [...resolvedSessions]) {
+								if (id === sessionID || resolved.ownerID === sessionID) {
+									resolvedSessions.delete(id);
+								}
+							}
 							idle.onDeleted(sessionID);
+							const removedOverrides = removeSessionOverrides(sessionID);
+							if (removedOverrides) {
+								await emitOverridesChanged(sessionID);
+							}
 							await emitActivity(sessionID, event.type);
 						}
 						continue;
@@ -540,6 +821,7 @@ export default {
 							sessionID,
 							event.type.slice(event.type.lastIndexOf(".") + 1),
 						);
+						await resolveOwnerIfNeeded(sessionID);
 						await idle.onExecutionEnded(sessionID);
 						await emitActivity(sessionID, event.type);
 						continue;
@@ -567,7 +849,10 @@ export default {
 				toolRegistration = await ctx.tool.transform((editor) => {
 					editor.add(
 						compactContextTool(ctx.session, {
-							getSettings: () => readSettings(ctx.options),
+							getSettings: (sessionID) =>
+								sessionID
+									? effectiveSettingsFor(sessionID)
+									: readSettings(ctx.options),
 							pending: pendingOverrides,
 							attempting: compactAttempting,
 							isSubagent: (sessionID) => subagents.isSubagent(sessionID),
@@ -587,7 +872,7 @@ export default {
 				async (event) => {
 					try {
 						if (compacting.has(event.sessionID)) return;
-						const settings = readSettings(ctx.options);
+						const settings = await effectiveSettingsFor(event.sessionID);
 						const tokens = usageTotal(usage.get(event.sessionID));
 						if (tokens === undefined) return;
 						if (!settings.compactSubagents) {
@@ -631,7 +916,7 @@ export default {
 			.hook("context", async (event) => {
 				idle.onRequest(event.sessionID);
 				if (compacting.has(event.sessionID)) return;
-				const settings = readSettings(ctx.options);
+				const settings = await effectiveSettingsFor(event.sessionID);
 				const modelWindow = windows.get(
 					windowKey(event.model.providerID, event.model.id),
 				);
@@ -677,6 +962,7 @@ export default {
 				toolRegistration?.dispose();
 				stepRegistration?.dispose();
 				subagents.clear();
+				resolvedSessions.clear();
 				await idle.cleanup();
 				throw err;
 			});
@@ -687,6 +973,7 @@ export default {
 			stepRegistration?.dispose();
 			registration.dispose();
 			subagents.clear();
+			resolvedSessions.clear();
 			await idle.cleanup();
 			await restorePendingOnCleanup(ctx.session, pendingOverrides);
 		};

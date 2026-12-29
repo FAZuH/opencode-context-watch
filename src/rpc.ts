@@ -1,39 +1,47 @@
 /** The RPC contract the sidebar reads context state and settings through. */
 export const RPC_ID = "context-watch";
 
+const SETTINGS_PROPERTIES = {
+	sidebar: { type: "boolean" },
+	warnPercent: { type: ["number", "null"] },
+	warnTokens: { type: ["number", "null"] },
+	windowTokens: { type: ["number", "null"] },
+	rearmPercent: { type: "number" },
+	rearmTokens: { type: "number" },
+	verbose: { type: "boolean" },
+	message: { type: "string" },
+	compactModel: {
+		type: ["object", "null"],
+		properties: {
+			providerID: { type: "string" },
+			id: { type: "string" },
+			variant: { type: "string" },
+		},
+		required: ["providerID", "id"],
+		additionalProperties: false,
+	},
+	idleCompactMinutes: {
+		anyOf: [{ type: "number" }, { type: "string", enum: ["auto"] }],
+	},
+	idleCompactMinTokens: { type: "number" },
+	idleCompactByModel: {
+		type: "object",
+		additionalProperties: { type: "number" },
+	},
+	idleCompactSubagents: { type: "boolean" },
+	compactSubagents: { type: "boolean" },
+	thresholdCompact: { type: "boolean" },
+} as const;
+
+const OVERRIDES_SCHEMA = {
+	type: "object",
+	properties: SETTINGS_PROPERTIES,
+	additionalProperties: false,
+} as const;
+
 const SETTINGS_SCHEMA = {
 	type: "object",
-	properties: {
-		sidebar: { type: "boolean" },
-		warnPercent: { type: ["number", "null"] },
-		warnTokens: { type: ["number", "null"] },
-		windowTokens: { type: ["number", "null"] },
-		rearmPercent: { type: "number" },
-		rearmTokens: { type: "number" },
-		verbose: { type: "boolean" },
-		message: { type: "string" },
-		compactModel: {
-			type: ["object", "null"],
-			properties: {
-				providerID: { type: "string" },
-				id: { type: "string" },
-				variant: { type: "string" },
-			},
-			required: ["providerID", "id"],
-			additionalProperties: false,
-		},
-		idleCompactMinutes: {
-			anyOf: [{ type: "number" }, { type: "string", enum: ["auto"] }],
-		},
-		idleCompactMinTokens: { type: "number" },
-		idleCompactByModel: {
-			type: "object",
-			additionalProperties: { type: "number" },
-		},
-		idleCompactSubagents: { type: "boolean" },
-		compactSubagents: { type: "boolean" },
-		thresholdCompact: { type: "boolean" },
-	},
+	properties: SETTINGS_PROPERTIES,
 	required: [
 		"sidebar",
 		"warnPercent",
@@ -88,6 +96,7 @@ const IDLE_SNAPSHOT_SCHEMA = {
 		lastRequestAt: { type: "number" },
 		deadline: { type: "number" },
 		remainingMs: { type: "number" },
+		reason: { type: "string" },
 	},
 	required: ["armed", "minTokens"],
 	additionalProperties: false,
@@ -161,6 +170,7 @@ const SESSION_SNAPSHOT_SCHEMA = {
 		context: CONTEXT_SNAPSHOT_SCHEMA,
 		compaction: COMPACTION_SNAPSHOT_SCHEMA,
 		idle: IDLE_SNAPSHOT_SCHEMA,
+		overrideCount: { type: "number" },
 		subagents: {
 			type: "array",
 			items: SUBAGENT_SNAPSHOT_SCHEMA,
@@ -173,6 +183,7 @@ const SESSION_SNAPSHOT_SCHEMA = {
 		"context",
 		"compaction",
 		"idle",
+		"overrideCount",
 		"subagents",
 	],
 	additionalProperties: false,
@@ -263,6 +274,89 @@ export const Contract = {
 				additionalProperties: false,
 			},
 		},
+		getSessionSettings: {
+			input: {
+				type: "object",
+				properties: { sessionID: { type: "string" } },
+				required: ["sessionID"],
+				additionalProperties: false,
+			},
+			output: {
+				type: "object",
+				properties: {
+					ok: { type: "boolean" },
+					error: { type: "string" },
+					sessionID: { type: "string" },
+					ownerSessionID: { type: "string" },
+					ownerTitle: { type: "string" },
+					isSubagent: { type: "boolean" },
+					overrides: OVERRIDES_SCHEMA,
+					overrideCount: { type: "number" },
+					global: SETTINGS_SCHEMA,
+					effective: SETTINGS_SCHEMA,
+				},
+				required: ["ok"],
+				additionalProperties: false,
+			},
+		},
+		setSessionOverride: {
+			input: {
+				type: "object",
+				properties: {
+					sessionID: { type: "string" },
+					key: { type: "string" },
+					value: {},
+				},
+				required: ["sessionID", "key", "value"],
+				additionalProperties: false,
+			},
+			output: {
+				type: "object",
+				properties: {
+					ok: { type: "boolean" },
+					error: { type: "string" },
+				},
+				required: ["ok"],
+				additionalProperties: false,
+			},
+		},
+		resetSessionOverride: {
+			input: {
+				type: "object",
+				properties: {
+					sessionID: { type: "string" },
+					key: { type: "string" },
+				},
+				required: ["sessionID", "key"],
+				additionalProperties: false,
+			},
+			output: {
+				type: "object",
+				properties: {
+					ok: { type: "boolean" },
+					error: { type: "string" },
+				},
+				required: ["ok"],
+				additionalProperties: false,
+			},
+		},
+		resetSessionAllOverrides: {
+			input: {
+				type: "object",
+				properties: { sessionID: { type: "string" } },
+				required: ["sessionID"],
+				additionalProperties: false,
+			},
+			output: {
+				type: "object",
+				properties: {
+					ok: { type: "boolean" },
+					error: { type: "string" },
+				},
+				required: ["ok"],
+				additionalProperties: false,
+			},
+		},
 	},
 	events: {
 		changed: {
@@ -294,6 +388,18 @@ export const Contract = {
 					settings: SETTINGS_SCHEMA,
 				},
 				required: ["settings"],
+				additionalProperties: false,
+			},
+		},
+		overridesChanged: {
+			schema: {
+				type: "object",
+				properties: {
+					sessionID: { type: "string" },
+					overrides: OVERRIDES_SCHEMA,
+					count: { type: "number" },
+				},
+				required: ["sessionID", "overrides", "count"],
 				additionalProperties: false,
 			},
 		},

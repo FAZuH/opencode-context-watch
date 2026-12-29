@@ -8,6 +8,7 @@ import plugin from "../src/index";
 import {
 	DEFAULT_SETTINGS,
 	type readSettings,
+	readSettingsState,
 	settingsFile,
 	setSetting as writeSetting,
 } from "../src/settings";
@@ -110,6 +111,8 @@ interface EmittedEvent {
 		kind?: string;
 		status?: { tokens?: number };
 		settings?: Record<string, unknown>;
+		overrides?: Record<string, unknown>;
+		count?: number;
 	};
 }
 
@@ -129,6 +132,18 @@ function fakeContext(fix: Fix = {}) {
 	let snapshotHandler: ((input: unknown) => Promise<unknown>) | undefined;
 	let getSettingsHandler: ((input: unknown) => Promise<unknown>) | undefined;
 	let setSettingHandler: ((input: unknown) => Promise<unknown>) | undefined;
+	let getSessionSettingsHandler:
+		| ((input: unknown) => Promise<unknown>)
+		| undefined;
+	let setSessionOverrideHandler:
+		| ((input: unknown) => Promise<unknown>)
+		| undefined;
+	let resetSessionOverrideHandler:
+		| ((input: unknown) => Promise<unknown>)
+		| undefined;
+	let resetSessionAllOverridesHandler:
+		| ((input: unknown) => Promise<unknown>)
+		| undefined;
 	const emits: EmittedEvent[] = [];
 	let toolDefinition: ToolDefinition | undefined;
 	let toolDisposals = 0;
@@ -157,6 +172,11 @@ function fakeContext(fix: Fix = {}) {
 							snapshotHandler = handlers.snapshot;
 							getSettingsHandler = handlers.getSettings;
 							setSettingHandler = handlers.setSetting;
+							getSessionSettingsHandler = handlers.getSessionSettings;
+							setSessionOverrideHandler = handlers.setSessionOverride;
+							resetSessionOverrideHandler = handlers.resetSessionOverride;
+							resetSessionAllOverridesHandler =
+								handlers.resetSessionAllOverrides;
 							return {
 								events: {
 									emit: async (type: string, data: unknown) => {
@@ -318,6 +338,32 @@ function fakeContext(fix: Fix = {}) {
 		setSetting: async (input: unknown): Promise<SettingsResult> => {
 			if (!setSettingHandler) throw new Error("no setSetting handler");
 			return (await setSettingHandler(input)) as SettingsResult;
+		},
+		getSessionSettings: async (input: unknown): Promise<unknown> => {
+			if (!getSessionSettingsHandler) {
+				throw new Error("no getSessionSettings handler");
+			}
+			return await getSessionSettingsHandler(input);
+		},
+		setSessionOverride: async (input: unknown): Promise<SettingsResult> => {
+			if (!setSessionOverrideHandler) {
+				throw new Error("no setSessionOverride handler");
+			}
+			return (await setSessionOverrideHandler(input)) as SettingsResult;
+		},
+		resetSessionOverride: async (input: unknown): Promise<SettingsResult> => {
+			if (!resetSessionOverrideHandler) {
+				throw new Error("no resetSessionOverride handler");
+			}
+			return (await resetSessionOverrideHandler(input)) as SettingsResult;
+		},
+		resetSessionAllOverrides: async (
+			input: unknown,
+		): Promise<SettingsResult> => {
+			if (!resetSessionAllOverridesHandler) {
+				throw new Error("no resetSessionAllOverrides handler");
+			}
+			return (await resetSessionAllOverridesHandler(input)) as SettingsResult;
 		},
 		emits: () => emits,
 		disposals: () => disposals,
@@ -1848,5 +1894,406 @@ describe("snapshot RPC", () => {
 		} finally {
 			error.mockRestore();
 		}
+	});
+});
+
+interface SessionSettingsView {
+	ok: boolean;
+	error?: string;
+	sessionID?: string;
+	ownerSessionID?: string;
+	ownerTitle?: string;
+	isSubagent?: boolean;
+	overrides: Record<string, unknown>;
+	overrideCount: number;
+	global: {
+		idleCompactMinutes?: unknown;
+		idleCompactByModel?: unknown;
+		[key: string]: unknown;
+	};
+	effective: {
+		idleCompactMinutes?: unknown;
+		idleCompactSubagents?: unknown;
+		warnTokens?: unknown;
+		compactModel?: unknown;
+		thresholdCompact?: unknown;
+		[key: string]: unknown;
+	};
+}
+
+describe("session settings overrides RPC", () => {
+	const OPTIONS = { warnPercent: 0.8, warnTokens: 10_000_000 };
+
+	test("getSessionSettings resolves owner, title, overrides and by-model global", async () => {
+		const fake = await start({
+			options: {
+				...OPTIONS,
+				idleCompactMinutes: 10,
+				idleCompactByModel: { "acme/big": 30 },
+			},
+			models: MODELS,
+			rpc: true,
+			parentIDs: { child: "parent", grand: "child" },
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		await fake.emit({
+			type: "session.created",
+			data: { sessionID: "parent", title: "Parent" },
+		});
+		await fake.emit({
+			type: "session.created",
+			data: { sessionID: "child", parentID: "parent", title: "Child" },
+		});
+		await fake.emit({
+			type: "session.created",
+			data: { sessionID: "grand", parentID: "child", title: "Grand" },
+		});
+		expect(
+			await fake.setSessionOverride({
+				sessionID: "parent",
+				key: "idleCompactMinutes",
+				value: 7,
+			}),
+		).toEqual({ ok: true });
+		expect(
+			await fake.setSessionOverride({
+				sessionID: "parent",
+				key: "idleCompactSubagents",
+				value: true,
+			}),
+		).toEqual({ ok: true });
+
+		const parent = (await fake.getSessionSettings({
+			sessionID: "parent",
+		})) as SessionSettingsView;
+		expect(parent).toMatchObject({
+			ok: true,
+			sessionID: "parent",
+			ownerSessionID: "parent",
+			isSubagent: false,
+			overrides: { idleCompactMinutes: 7, idleCompactSubagents: true },
+			overrideCount: 2,
+		});
+		expect(parent.global.idleCompactMinutes).toBe(30);
+		expect(parent.global.idleCompactByModel).toEqual({ "acme/big": 30 });
+		expect(parent.effective.idleCompactMinutes).toBe(7);
+		expect(parent.effective.idleCompactSubagents).toBe(true);
+
+		const child = (await fake.getSessionSettings({
+			sessionID: "child",
+		})) as SessionSettingsView;
+		expect(child).toMatchObject({
+			ok: true,
+			ownerSessionID: "parent",
+			ownerTitle: "Parent",
+			isSubagent: true,
+			overrideCount: 2,
+		});
+		expect(child.effective.idleCompactMinutes).toBe(7);
+
+		const grand = (await fake.getSessionSettings({
+			sessionID: "grand",
+		})) as SessionSettingsView;
+		expect(grand).toMatchObject({
+			ownerSessionID: "parent",
+			ownerTitle: "Parent",
+			isSubagent: true,
+			overrideCount: 2,
+		});
+		expect(grand.effective.idleCompactMinutes).toBe(7);
+
+		const other = (await fake.getSessionSettings({
+			sessionID: "other",
+		})) as SessionSettingsView;
+		expect(other).toMatchObject({
+			ok: true,
+			ownerSessionID: "other",
+			isSubagent: false,
+			overrides: {},
+			overrideCount: 0,
+		});
+		expect(other.global.idleCompactMinutes).toBe(30);
+		expect(other.effective.idleCompactMinutes).toBe(30);
+	});
+
+	test("global by-model falls back to general minutes for a model without an entry", async () => {
+		const fake = await start({
+			options: {
+				...OPTIONS,
+				idleCompactMinutes: 10,
+				idleCompactByModel: { "acme/big": 30 },
+			},
+			models: MODELS,
+			rpc: true,
+			sessionModel: { providerID: "acme", id: "tiny" },
+		});
+		const view = (await fake.getSessionSettings({
+			sessionID: "tiny-session",
+		})) as SessionSettingsView;
+		expect(view.global.idleCompactMinutes).toBe(10);
+		expect(view.effective.idleCompactMinutes).toBe(10);
+	});
+
+	test("set, reset one and reset all keep null overrides distinct from reset", async () => {
+		const fake = await start({
+			options: OPTIONS,
+			models: MODELS,
+			rpc: true,
+		});
+		expect(
+			await fake.setSessionOverride({
+				sessionID: "s1",
+				key: "warnTokens",
+				value: null,
+			}),
+		).toEqual({ ok: true });
+		expect(
+			await fake.setSessionOverride({
+				sessionID: "s1",
+				key: "compactModel",
+				value: null,
+			}),
+		).toEqual({ ok: true });
+		expect(
+			await fake.setSessionOverride({
+				sessionID: "s1",
+				key: "thresholdCompact",
+				value: false,
+			}),
+		).toEqual({ ok: true });
+
+		let view = (await fake.getSessionSettings({
+			sessionID: "s1",
+		})) as SessionSettingsView;
+		expect(view.overrides).toEqual({
+			warnTokens: null,
+			compactModel: null,
+			thresholdCompact: false,
+		});
+		expect(view.overrideCount).toBe(3);
+		expect(view.effective.warnTokens).toBeNull();
+		expect(view.effective.compactModel).toBeNull();
+		expect(view.effective.thresholdCompact).toBe(false);
+
+		expect(
+			await fake.resetSessionOverride({ sessionID: "s1", key: "warnTokens" }),
+		).toEqual({ ok: true });
+		view = (await fake.getSessionSettings({
+			sessionID: "s1",
+		})) as SessionSettingsView;
+		expect(view.overrides).toEqual({
+			compactModel: null,
+			thresholdCompact: false,
+		});
+		expect(view.overrideCount).toBe(2);
+		expect(view.effective.warnTokens).toBe(10_000_000);
+
+		expect(await fake.resetSessionAllOverrides({ sessionID: "s1" })).toEqual({
+			ok: true,
+		});
+		view = (await fake.getSessionSettings({
+			sessionID: "s1",
+		})) as SessionSettingsView;
+		expect(view.overrides).toEqual({});
+		expect(view.overrideCount).toBe(0);
+		expect(view.effective.thresholdCompact).toBe(true);
+		const events = fake
+			.emits()
+			.filter((event) => event.type === "overridesChanged");
+		expect(events.at(-1)?.data).toEqual({
+			sessionID: "s1",
+			overrides: {},
+			count: 0,
+		});
+	});
+
+	test("overrides are isolated per session and affect status", async () => {
+		const fake = await start({
+			options: OPTIONS,
+			models: MODELS,
+			rpc: true,
+		});
+		expect(
+			await fake.setSessionOverride({
+				sessionID: "s1",
+				key: "warnPercent",
+				value: null,
+			}),
+		).toEqual({ ok: true });
+		expect(
+			await fake.setSessionOverride({
+				sessionID: "s1",
+				key: "warnTokens",
+				value: 500,
+			}),
+		).toEqual({ ok: true });
+		expect((await fake.status("s1")).status).toMatchObject({
+			warnPercent: null,
+			warnTokens: 500,
+		});
+		expect((await fake.status("s2")).status).toMatchObject({
+			warnPercent: 0.8,
+			warnTokens: 10_000_000,
+		});
+		const s2 = (await fake.getSessionSettings({
+			sessionID: "s2",
+		})) as SessionSettingsView;
+		expect(s2.overrides).toEqual({});
+	});
+
+	test("invalid override calls fail without writing", async () => {
+		const fake = await start({ models: MODELS, rpc: true });
+		expect(
+			await fake.setSessionOverride({
+				sessionID: "",
+				key: "verbose",
+				value: true,
+			}),
+		).toEqual({ ok: false, error: "sessionID must be a non-empty string" });
+		expect(
+			await fake.setSessionOverride({
+				sessionID: "s1",
+				key: "bogus",
+				value: true,
+			}),
+		).toEqual({ ok: false, error: 'unknown setting "bogus"' });
+		expect(
+			await fake.setSessionOverride({
+				sessionID: "s1",
+				key: "verbose",
+				value: "yes",
+			}),
+		).toEqual({ ok: false, error: "verbose must be a boolean" });
+		expect(await fake.getSessionSettings({ sessionID: "" })).toEqual({
+			ok: false,
+			error: "sessionID must be a non-empty string",
+		});
+		expect(
+			await fake.resetSessionOverride({ sessionID: "s1", key: "bogus" }),
+		).toEqual({ ok: false, error: 'unknown setting "bogus"' });
+		expect(await fake.resetSessionAllOverrides({ sessionID: "" })).toEqual({
+			ok: false,
+			error: "sessionID must be a non-empty string",
+		});
+		expect(readSettingsState(undefined).overrides).toEqual({});
+	});
+
+	test("overridesChanged fires on set, reset and deletion, and deletion removes storage", async () => {
+		const fake = await start({ models: MODELS, rpc: true });
+		await fake.setSessionOverride({
+			sessionID: "s1",
+			key: "thresholdCompact",
+			value: false,
+		});
+		await fake.setSessionOverride({
+			sessionID: "s1",
+			key: "verbose",
+			value: true,
+		});
+		await fake.resetSessionOverride({ sessionID: "s1", key: "verbose" });
+		await fake.emit(sessionEvent("session.deleted", "s1"));
+		const events = fake
+			.emits()
+			.filter((event) => event.type === "overridesChanged")
+			.map((event) => event.data);
+		expect(events).toEqual([
+			{
+				sessionID: "s1",
+				overrides: { thresholdCompact: false },
+				count: 1,
+			},
+			{
+				sessionID: "s1",
+				overrides: { thresholdCompact: false, verbose: true },
+				count: 2,
+			},
+			{
+				sessionID: "s1",
+				overrides: { thresholdCompact: false },
+				count: 1,
+			},
+			{ sessionID: "s1", overrides: {}, count: 0 },
+		]);
+		expect(readSettingsState(undefined).overrides).toEqual({});
+	});
+
+	test("a parent override applies to its subagents and nested subagents only", async () => {
+		const fake = await start({
+			options: { warnPercent: 0.5, compactSubagents: false },
+			models: MODELS,
+			rpc: true,
+			tool: true,
+			parentIDs: {
+				child: "parent",
+				grand: "child",
+				otherChild: "otherParent",
+			},
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		expect(
+			await fake.setSessionOverride({
+				sessionID: "parent",
+				key: "compactSubagents",
+				value: true,
+			}),
+		).toEqual({ ok: true });
+		await fake.emit(stepEnded("child", { input: 60_000 }));
+		await fake.emit(stepEnded("grand", { input: 60_000 }));
+		await fake.emit(stepEnded("otherChild", { input: 60_000 }));
+		expect(injectedText(await fake.request({ sessionID: "child" }))).toBe(
+			DEFAULTS.message,
+		);
+		expect(injectedText(await fake.request({ sessionID: "grand" }))).toBe(
+			DEFAULTS.message,
+		);
+		expect(await fake.request({ sessionID: "otherChild" })).toEqual([]);
+		const tool = fake.toolDefinition() as ToolDefinition;
+		expect((await tool.execute({}, { sessionID: "child" })).content).toContain(
+			"Compaction requested",
+		);
+		expect((await tool.execute({}, { sessionID: "grand" })).content).toContain(
+			"Compaction requested",
+		);
+		expect(
+			(await tool.execute({}, { sessionID: "otherChild" })).content,
+		).toContain("disabled for subagent sessions");
+	});
+
+	test("snapshot reports overrideCount and the no-timer reason from the session override", async () => {
+		const fake = await start({
+			options: { ...OPTIONS, idleCompactMinutes: 0 },
+			models: MODELS,
+			rpc: true,
+			parentIDs: { child: "s1" },
+		});
+		await fake.emit({
+			type: "session.created",
+			data: { sessionID: "child", parentID: "s1", title: "Child" },
+		});
+		expect(
+			await fake.setSessionOverride({
+				sessionID: "s1",
+				key: "thresholdCompact",
+				value: false,
+			}),
+		).toEqual({ ok: true });
+		expect(
+			await fake.setSessionOverride({
+				sessionID: "orphan",
+				key: "verbose",
+				value: true,
+			}),
+		).toEqual({ ok: true });
+		await fake.emit(stepEnded("s1", { input: 1_000 }));
+		const snapshot = await fake.snapshot();
+		const s1 = snapshot.sessions.find((s) => s.sessionID === "s1");
+		const child = snapshot.sessions.find((s) => s.sessionID === "child");
+		const orphan = snapshot.sessions.find((s) => s.sessionID === "orphan");
+		expect(s1?.overrideCount).toBe(1);
+		expect(s1?.idle.reason).toBe("Idle Compact is off");
+		expect(child?.overrideCount).toBe(1);
+		expect(child?.idle.reason).toBe("Idle Compact is off");
+		expect(orphan?.overrideCount).toBe(1);
+		expect(orphan?.idle.reason).toBe("Idle Compact is off");
 	});
 });

@@ -54,6 +54,7 @@ export interface SessionSnapshot {
 	context: SessionContextSnapshot;
 	compaction: SessionCompactionSnapshot;
 	idle: IdleSnapshot;
+	overrideCount: number;
 	subagents: SubagentSnapshot[];
 }
 
