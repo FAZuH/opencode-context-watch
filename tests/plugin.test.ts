@@ -1003,6 +1003,73 @@ describe("window threshold auto-compaction", () => {
 		expect(fake.calls().prompt).toHaveLength(1);
 	});
 
+	test("two plugin instances on one session enqueue one compaction and one continue", async () => {
+		const a = await start({ options: OPTIONS, models: MODELS });
+		const b = await start({ options: OPTIONS, models: MODELS });
+		await a.emit(stepEnded("s1", CROSSING));
+		await b.emit(stepEnded("s1", CROSSING));
+		await Promise.all([
+			a.emit(sessionEvent("session.execution.succeeded", "s1")),
+			b.emit(sessionEvent("session.execution.succeeded", "s1")),
+		]);
+
+		expect([...a.calls().compact, ...b.calls().compact]).toEqual([
+			{ sessionID: "s1" },
+		]);
+		expect([...a.calls().prompt, ...b.calls().prompt]).toEqual([
+			{ sessionID: "s1", text: "continue", delivery: "steer" },
+		]);
+
+		await Promise.all([
+			a.emit(sessionEvent("session.compaction.ended", "s1")),
+			b.emit(sessionEvent("session.compaction.ended", "s1")),
+		]);
+		await a.emit(stepEnded("s1", CROSSING));
+		await b.emit(stepEnded("s1", CROSSING));
+		await Promise.all([
+			a.emit(sessionEvent("session.execution.succeeded", "s1")),
+			b.emit(sessionEvent("session.execution.succeeded", "s1")),
+		]);
+
+		expect([...a.calls().compact, ...b.calls().compact]).toHaveLength(2);
+		await a.dispose();
+		await b.dispose();
+	});
+
+	test("two plugin instances with a compact model continue once", async () => {
+		const BIG: ModelRef = { providerID: "acme", id: "big" };
+		const FAST: ModelRef = { providerID: "acme", id: "fast" };
+		const fix = {
+			options: { ...OPTIONS, compactModel: FAST },
+			models: MODELS,
+			sessionModel: BIG,
+		};
+		const a = await start(fix);
+		const b = await start(fix);
+		await a.emit(stepEnded("s1", CROSSING));
+		await b.emit(stepEnded("s1", CROSSING));
+		await Promise.all([
+			a.emit(sessionEvent("session.execution.succeeded", "s1")),
+			b.emit(sessionEvent("session.execution.succeeded", "s1")),
+		]);
+
+		expect([...a.calls().switchModel, ...b.calls().switchModel]).toHaveLength(
+			1,
+		);
+		expect([...a.calls().compact, ...b.calls().compact]).toHaveLength(1);
+		expect([...a.calls().prompt, ...b.calls().prompt]).toEqual([]);
+
+		await Promise.all([
+			a.emit(sessionEvent("session.compaction.ended", "s1")),
+			b.emit(sessionEvent("session.compaction.ended", "s1")),
+		]);
+		expect([...a.calls().prompt, ...b.calls().prompt]).toEqual([
+			{ sessionID: "s1", text: "continue", delivery: "steer" },
+		]);
+		await a.dispose();
+		await b.dispose();
+	});
+
 	test("re-arms after a compaction and compacts the next crossing", async () => {
 		const fake = await start({ options: OPTIONS, models: MODELS });
 		await fake.emit(stepEnded("s1", CROSSING));

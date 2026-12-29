@@ -6,6 +6,11 @@
  * the execution terminal event, never during a step or tool call.
  */
 
+import {
+	claimWindowCrossing,
+	hasWindowCrossing,
+	releaseWindowCrossing,
+} from "./claim";
 import { type PendingOverride, compactWithContinue } from "./compact";
 import type { ContextWatchSettings } from "./settings";
 import type { PluginContext } from "./types";
@@ -25,7 +30,8 @@ interface WindowMember {
 	) => Promise<number | undefined>;
 	getSettings: (sessionID: string) => Promise<ContextWatchSettings>;
 	isSubagent: (sessionID: string) => Promise<boolean>;
-	triggered: Set<string>;
+	owner: object;
+	owned: Set<string>;
 	warnedUnsupported: boolean;
 	warnedNoCompact: boolean;
 }
@@ -41,7 +47,10 @@ function noteSample(
 ): void {
 	if (member.stopped || !sessionID) return;
 	if (!usableTokens(tokens) || !usableTokens(window) || !(window > 0)) return;
-	if (tokens < window) member.triggered.delete(sessionID);
+	if (tokens < window) {
+		releaseWindowCrossing(sessionID);
+		member.owned.delete(sessionID);
+	}
 }
 
 async function onExecutionEnded(
@@ -57,11 +66,12 @@ async function onExecutionEnded(
 		return false;
 	}
 	if (tokens < window) {
-		member.triggered.delete(sessionID);
+		releaseWindowCrossing(sessionID);
+		member.owned.delete(sessionID);
 		return false;
 	}
 	if (!settings.thresholdCompact) return false;
-	if (member.triggered.has(sessionID)) return false;
+	if (hasWindowCrossing(sessionID)) return false;
 	if (
 		member.compacting.has(sessionID) ||
 		member.pending.has(sessionID) ||
@@ -98,7 +108,8 @@ async function onExecutionEnded(
 		}
 		return false;
 	}
-	member.triggered.add(sessionID);
+	if (!claimWindowCrossing(sessionID, member.owner)) return false;
+	member.owned.add(sessionID);
 	const outcome = await compactWithContinue(
 		member.ctx.session,
 		sessionID,
@@ -164,24 +175,36 @@ export function startWindowAutoCompact(
 		getWindow: options.getWindow,
 		getSettings: options.getSettings,
 		isSubagent: options.isSubagent,
-		triggered: new Set(),
+		owner: {},
+		owned: new Set(),
 		warnedUnsupported: false,
 		warnedNoCompact: false,
+	};
+	const release = (sessionID: string) => {
+		releaseWindowCrossing(sessionID, member.owner);
+		member.owned.delete(sessionID);
 	};
 	return {
 		noteSample: (sessionID, tokens, window) =>
 			noteSample(member, sessionID, tokens, window),
-		hasTriggered: (sessionID) => member.triggered.has(sessionID),
+		hasTriggered: (sessionID) => hasWindowCrossing(sessionID),
 		onExecutionEnded: (sessionID) => onExecutionEnded(member, sessionID),
 		onCompactionEnded: (sessionID) => {
-			if (!member.stopped) member.triggered.delete(sessionID);
+			if (!member.stopped) {
+				releaseWindowCrossing(sessionID);
+				member.owned.delete(sessionID);
+			}
 		},
 		onDeleted: (sessionID) => {
-			if (!member.stopped) member.triggered.delete(sessionID);
+			if (!member.stopped) {
+				releaseWindowCrossing(sessionID);
+				member.owned.delete(sessionID);
+			}
 		},
 		cleanup: () => {
 			member.stopped = true;
-			member.triggered.clear();
+			for (const sessionID of member.owned) release(sessionID);
+			member.owned.clear();
 		},
 	};
 }
