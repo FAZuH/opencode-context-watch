@@ -44,7 +44,8 @@ export const DEFAULTS: Required<ContextWatchOptions> = {
 	verbose: false,
 	message: `[context-watch] Context is above this session's custom threshold set by the user.
 1. Persist only what your workflow requires: scratch space, memory, or task notes.
-2. Call the compact_context tool to compact and continue.`,
+2. Call the compact_context tool to compact and continue.
+If you do not, the plugin compacts this session automatically when the context reaches the window.`,
 	compactModel: null,
 	idleCompactMinutes: "auto",
 	idleCompactMinTokens: 200_000,

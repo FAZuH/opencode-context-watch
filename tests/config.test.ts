@@ -175,6 +175,9 @@ describe("resolveOptions", () => {
 		expect(DEFAULTS.message).toContain(
 			"2. Call the compact_context tool to compact and continue.",
 		);
+		expect(DEFAULTS.message).toContain(
+			"the plugin compacts this session automatically when the context reaches the window",
+		);
 		expect(DEFAULTS.message).not.toMatch(/continuation message/i);
 		expect(DEFAULTS.message).not.toContain("opencode api");
 		expect(DEFAULTS.message).not.toContain("/api/session/");

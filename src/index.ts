@@ -59,6 +59,7 @@ import type {
 	StepEndedData,
 	StepTokens,
 } from "./types";
+import { startWindowAutoCompact } from "./window";
 
 const PREFIX = "[context-watch]";
 
@@ -151,6 +152,16 @@ export default {
 						console.error(`${PREFIX} idle event failed:`, err);
 					});
 			},
+		});
+		const windowCompact = startWindowAutoCompact({
+			ctx,
+			compacting,
+			pending: pendingOverrides,
+			compactAttempting,
+			getTokens: (sessionID) => usageTotal(usage.get(sessionID)),
+			getWindow: (sessionID, settings) => windowOf(sessionID, settings),
+			getSettings: (sessionID) => effectiveSettingsFor(sessionID),
+			isSubagent: (sessionID) => subagents.isSubagent(sessionID),
 		});
 
 		const statusOf = async (sessionID: string) => {
@@ -778,6 +789,7 @@ export default {
 							lastWarned.delete(sessionID);
 							lastStepAt.delete(sessionID);
 							idle.onCompactionEnded(sessionID);
+							windowCompact.onCompactionEnded(sessionID);
 							if (event.type === "session.compaction.ended") {
 								await handleCompactionEnded(
 									ctx.session,
@@ -818,6 +830,7 @@ export default {
 								}
 							}
 							idle.onDeleted(sessionID);
+							windowCompact.onDeleted(sessionID);
 							const removedOverrides = removeSessionOverrides(sessionID);
 							if (removedOverrides) {
 								await emitOverridesChanged(sessionID);
@@ -834,6 +847,7 @@ export default {
 						);
 						await resolveOwnerIfNeeded(sessionID);
 						await idle.onExecutionEnded(sessionID);
+						await windowCompact.onExecutionEnded(sessionID);
 						await emitActivity(sessionID, event.type);
 						continue;
 					}
@@ -846,6 +860,15 @@ export default {
 					if (!step.tokens) continue;
 					usage.set(step.sessionID, step.tokens);
 					lastStepAt.set(step.sessionID, Date.now());
+					if (windowCompact.hasTriggered(step.sessionID)) {
+						const settings = await effectiveSettingsFor(step.sessionID);
+						const window = await windowOf(step.sessionID, settings);
+						windowCompact.noteSample(
+							step.sessionID,
+							usageTotal(step.tokens),
+							window,
+						);
+					}
 					await publish(step.sessionID);
 				}
 			} catch (err) {
@@ -892,6 +915,7 @@ export default {
 							if (subagent) return;
 						}
 						const window = await windowOf(event.sessionID, settings);
+						windowCompact.noteSample(event.sessionID, tokens, window);
 						const result = assess(
 							settings,
 							tokens,
@@ -937,6 +961,7 @@ export default {
 				}
 				const tokens = usageTotal(usage.get(event.sessionID));
 				if (tokens === undefined) return;
+				windowCompact.noteSample(event.sessionID, tokens, window);
 				if (!settings.thresholdCompact) return;
 				if (!settings.compactSubagents) {
 					const subagent = await subagents.isSubagent(event.sessionID);
@@ -974,6 +999,7 @@ export default {
 				stepRegistration?.dispose();
 				subagents.clear();
 				resolvedSessions.clear();
+				windowCompact.cleanup();
 				await idle.cleanup();
 				throw err;
 			});
@@ -985,6 +1011,7 @@ export default {
 			registration.dispose();
 			subagents.clear();
 			resolvedSessions.clear();
+			windowCompact.cleanup();
 			await idle.cleanup();
 			await restorePendingOnCleanup(ctx.session, pendingOverrides);
 		};

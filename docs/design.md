@@ -22,11 +22,11 @@ and session-model rows come from the 2.3.0 promise API; the
 | `ctx.session.hook("context", cb)` | resolves `{ dispose() }`; event has `sessionID`, `model: { id, providerID, variant }`, `messages` | the per-request warning |
 | `event.messages` | mutable array; appending `{ role: "user", content: [{ type: "text", text }] }` is accepted | carrying the warning to the model |
 | `ctx.session.hook("experimental.step", cb)` | live-probed on 2.6.7 (2026-12-29); runs before the `context` hook of each step; event has `sessionID`, `first`, and a mutable `messages` array; pushing `{ text, description?, metadata? }` records a synthetic transcript entry and sends it to the model as a user message without enqueuing in the inbox, waking the session, or counting as a prompt | the warning session notice on a rearm rise |
-| `ctx.event.subscribe({ signal })` | async iterable of `{ type, data }`; `session.step.ended` data has `sessionID` and `tokens` | the usage cache and idle context/turn signal |
-| `session.execution.succeeded/failed/interrupted` | event stream entries carrying `data.sessionID` | arm the idle timer when a turn ends above the token threshold |
+| `ctx.event.subscribe({ signal })` | async iterable of `{ type, data }`; `session.step.ended` data has `sessionID` and `tokens` | the usage cache, idle context, and window latch re-arm |
+| `session.execution.succeeded/failed/interrupted` | event stream entries carrying `data.sessionID` | arm the idle timer when a turn ends above the token threshold, and run the pending window threshold compaction once at turn end |
 | `session.status`, `session.execution.started`, `session.inbox.enqueued` | event stream entries carrying `data.sessionID`; `session.status` carries `status.type` `busy`, `retry`, or `idle` | cancel a pending idle timer; track session state (`session.status`) and execution start time (`session.execution.started`) |
 | `session.created`, `session.renamed` | event stream entries carrying session metadata (`sessionID`, `title`, `parentID`, `agent`, `model`, `location.directory`) and renamed `title` | track session metadata for snapshots |
-| `session.compaction.started/ended/failed` | event stream entries carrying `data.sessionID`; started may carry a string `reason` | suppress warnings, reset the pre-compaction sample, clear idle timer/context, track compaction metadata |
+| `session.compaction.started/ended/failed` | event stream entries carrying `data.sessionID`; started may carry a string `reason` | suppress warnings, reset the pre-compaction sample, clear idle timer/context, re-arm the window latch on end/failure, track compaction metadata |
 | `session.deleted` | event stream entry carrying `data.sessionID` | prune per-session state, timers, idle context, metadata, execution/compaction state, the subagent/owner caches, and stored session overrides |
 | `ctx.rpc.register(contract, handlers)` | resolves `{ events: { emit(type, data) } }`; optional on hosts without RPC | the sidebar's `status`, `idleStatus`, `snapshot`, `getSettings`, `setSetting`, `getSessionSettings`, `setSessionOverride`, `resetSessionOverride`, and `resetSessionAllOverrides` methods; `changed`, `idleChanged`, `activityChanged`, `settingsChanged`, and `overridesChanged` events |
 | `await ctx.tool.transform(cb)` | resolves `{ dispose() }`; `cb(editor)` is synchronous and `editor.add(definition)` registers a tool | the `compact_context` tool |
@@ -63,10 +63,10 @@ widen them only from a live probe, never from a package type.
 ```
 setup ──► resolveOptions(ctx.options)          → log option problems once
       ──► ctx.model.list().data                 → "providerID/modelID" → context window
-      ──► idle controller + subagent resolver    → in-memory timers and cached parentID lookups
+      ──► idle controller + window controller + subagent resolver → in-memory timers, window latch, cached parentID lookups
       ──► ctx.event.subscribe({ signal })       → usage, idle context/turn/activity/compaction events
-      ──► ctx.session.hook("experimental.step", cb) → effective settings → subagent gate → assess → push notice on rearm
-      ──► ctx.session.hook("context", cb)       → effective settings → subagent gate → assess → append warning, cancel idle timer
+      ──► ctx.session.hook("experimental.step", cb) → effective settings → subagent gate → assess → push notice on rearm, note window sample
+      ──► ctx.session.hook("context", cb)       → effective settings → subagent gate → assess → append warning, cancel idle timer, note window sample
       ──► ctx.tool.transform(cb)               → compact_context tool (live session settings, pending overrides, subagent gate)
       ──► ctx.rpc.register(contract, handlers)  → status / idleStatus / snapshot / settings / session overrides + events
       └─► returns cleanup: abort stream, dispose registrations, clear idle timers/context/cache, best-effort model restore
@@ -143,9 +143,10 @@ line is only visible in a real service log.
 
 `thresholdCompact: false` turns threshold compaction off: the context hook skips
 assessment and injection, status reports both bands as `null` with `over: false`,
-and `compact_context` returns a disabled result before touching the session.
-`warnPercent` and `warnTokens` keep their values for when it is turned back on.
-Idle compaction is controlled separately.
+`compact_context` returns a disabled result before touching the session, and the
+window threshold auto-compaction does not run. `warnPercent` and `warnTokens`
+keep their values for when it is turned back on. Idle compaction is controlled
+separately.
 
 ## Rearm band and the transient injection
 
@@ -177,14 +178,42 @@ the first one would show the warning in that step and lose it on the next
 ## Compaction and session state
 
 The `compact_context` tool is the plugin's manual compaction trigger; idle
-auto-compaction is the automatic one. It takes no input; it reads `sessionID`
-from the tool context, reads the effective settings fresh at execution time,
-admits the compaction with `ctx.session.compact`, then posts `continue` with
-`ctx.session.prompt({ delivery: "steer" })`. Both calls
-are admit-and-wake and return before the work finishes. The inbox runs the
-compaction first and keeps the steer text verbatim after the checkpoint.
-Conflicts and other failures return a short `{ content }` result instead of
-throwing into the session loop.
+auto-compaction and window threshold auto-compaction are the automatic ones. The
+tool takes no input; it reads `sessionID` from the tool context, reads the
+effective settings fresh at execution time, admits the compaction with
+`ctx.session.compact`, then posts `continue` with
+`ctx.session.prompt({ delivery: "steer" })`. Both calls are admit-and-wake and
+return before the work finishes. The inbox runs the compaction first and keeps
+the steer text verbatim after the checkpoint. Conflicts and other failures
+return a short `{ content }` result instead of throwing into the session loop.
+
+### Window threshold auto-compaction
+
+When a session's context reaches its effective window (`windowTokens` when set,
+otherwise the model's context window), the plugin compacts the session itself
+instead of relying on the model to call `compact_context`. The `context` and
+`experimental.step` hooks and `session.step.ended` only feed the sample and
+clear the re-arm latch when usage drops below the window; they never compact.
+The compaction runs from the execution terminal event
+(`session.execution.succeeded`, `.failed`, or `.interrupted`), after the turn
+and its tool calls have ended.
+
+It reuses `compactWithContinue` from `src/compact.ts`: `session.compact`, the
+`continue` steer prompt, and the `compactModel` switch/pending-override/restore
+lifecycle, including the `continue` queued on `session.compaction.ended`. It
+does not start while the session is compacting, holding a pending override, or
+already attempting a compaction. One per-session latch allows one compaction
+per crossing; it re-arms on `session.compaction.ended`, `session.compaction.failed`,
+when a sample drops below the window, or on session deletion. A failed admission
+keeps the latch until one of those clears it, so a failing host does not loop.
+
+It is gated by effective `thresholdCompact`; for a subagent session it also
+follows effective `compactSubagents` (not `idleCompactSubagents`, which gates
+idle auto-compaction only). Per-session overrides on the owner session apply to
+the session and its subagents through the existing owner resolution, read fresh
+at turn end. The warning notice and injection still fire at `warnPercent` and
+`warnTokens` as before; the default message and README state that the plugin
+compacts automatically at the window.
 
 ### Subagent threshold gate (`compactSubagents`)
 
@@ -195,16 +224,19 @@ entry, cleanup clears the cache, and a missing or failing `session.get` falls
 back to root/unknown so root sessions keep working.
 
 `compactSubagents` (boolean, default `false`) gates the normal threshold path,
-separately from `idleCompactSubagents` which gates idle auto-compaction:
+including window threshold auto-compaction, separately from
+`idleCompactSubagents` which gates idle auto-compaction:
 
 - With `false`, the `context` and `experimental.step` hooks skip threshold
   assessment, warning injection, session notices, `lastWarned` updates, and
   verbose logs for a subagent session (usage/window tracking and compaction
-  suppression still run, so sidebar status stays accurate), and
+  suppression still run, so sidebar status stays accurate), the window
+  threshold auto-compaction skips the subagent at turn end, and
   `compact_context` returns
   `compact_context is disabled for subagent sessions.` before calling
   `session.compact` or `session.prompt`.
-- With `true`, subagent sessions warn and compact exactly like root sessions.
+- With `true`, subagent sessions warn and compact exactly like root sessions,
+  including window threshold auto-compaction.
 - The effective value is read fresh on each hook call and tool execution, so a
   live `setSetting` toggle applies without restart.
 
@@ -216,12 +248,13 @@ for subagents is outside this setting.
 ### Compact model override
 
 `compactModel` is `{ providerID, id, variant? } | null` (default `null`). When
-it is `null` or absent, `compact_context` keeps the behavior above and makes no
-`session.switchModel` calls.
+it is `null` or absent, `compact_context`, window threshold auto-compaction, and
+idle auto-compaction keep the behavior above and make no `session.switchModel`
+calls.
 
 When a compact model is set, the manual tool follows the same resolution that
-idle auto-compaction reuses (the idle flow stores a pending override with
-`continue: false`, so it restores the model without continuing):
+window threshold auto-compaction reuses (the idle flow stores a pending override
+with `continue: false`, so it restores the model without continuing):
 
 1. It reads the original model with `session.get`. If the host lacks
    `session.switchModel` or `session.get` (a warning is logged once), or the
@@ -573,8 +606,8 @@ session ID) and never treat `null` as reset.
 | `idleCompactMinTokens` | `200000` | Minimum context tokens required at turn end and at fire; `0` removes the floor. |
 | `idleCompactByModel` | `{}` | Map `"providerID/id"` to minutes overriding the default; `0` disables that model. Keys are trimmed and split on the first `/`. |
 | `idleCompactSubagents` | `false` | Allow idle auto-compaction of subagent sessions (`parentID` non-empty). |
-| `compactSubagents` | `false` | Allow threshold warnings and `compact_context` for subagent sessions; separate from idle auto-compaction. Host auto-compaction is outside plugin control. |
-| `thresholdCompact` | `true` | Allow threshold warnings and `compact_context`; `false` ignores `warnPercent` and `warnTokens` for warnings/status and disables the tool. Idle compaction is separate. |
+| `compactSubagents` | `false` | Allow threshold warnings, `compact_context`, and window auto-compaction for subagent sessions; separate from idle auto-compaction. Host auto-compaction is outside plugin control. |
+| `thresholdCompact` | `true` | Allow threshold warnings, `compact_context`, and window auto-compaction; `false` ignores `warnPercent` and `warnTokens` for warnings/status, disables the tool, and skips window auto-compaction. Idle compaction is separate. |
 
 A rejected value is written to the OpenCode service log with `console.error`
 as `[context-watch] <key>: <message>`; unknown option keys and a non-object
@@ -594,6 +627,10 @@ these lines are only visible in a service log or terminal run.
 - Idle auto-compaction logs and drops a failed switch or compaction admission,
   restores the compact-model override immediately when needed, and does not
   retry until a later turn records a qualifying step.
+- Window threshold auto-compaction logs a failed admission or switch and keeps
+  its per-session latch until a compaction event, a below-window sample, or
+  session deletion clears it, so a failing host does not loop. A host without
+  `session.compact`/`session.prompt` logs once and skips.
 - Idle scheduling skips sessions below `idleCompactMinTokens` context tokens; at fire it skips
   missing, busy/archived, below-threshold, compacting, pending, and (by default)
   subagent sessions without retrying on later timers.
@@ -636,6 +673,11 @@ idle timers, execution-end scheduling at the `idleCompactMinTokens` threshold, r
 exclusion, compaction-step ignoring, memory-only cleanup/no sweep/no storage,
 activity cancellation, per-model and zero timeouts, subagent gate and live
 toggle, failed-compaction no-retry, and the no-continue compact-model path.
+`tests/plugin.test.ts` also covers window threshold auto-compaction: crossing
+the window compacts once at turn end (not on step or context hooks), no double
+compaction, re-arm after a compaction or a below-window sample, `thresholdCompact`
+and `compactSubagents` gating, owner override inheritance, and the compact-model
+override path.
 
 `dev.sh` is synced from `~/Projects/project-ops` (the `typescript` module).
 Never hand-edit or delete it here. Change it centrally and run
@@ -650,7 +692,7 @@ clearing on deletion, session-override RPCs (set/read/reset, per-session
 isolation, nested subagent inheritance, by-model global resolution, change
 events, deletion cleanup), and the `snapshot` RPC (metadata, context, state,
 compaction, pending override, `overrideCount`, no-timer reason, activity
-events). `tests/idle.test.ts` also covers snapshot idle timers, unarmed request
+events), plus window threshold auto-compaction. `tests/idle.test.ts` also covers snapshot idle timers, unarmed request
 times, running subagents with child idle state, in-flight compaction attempt
 snapshots, pre-arm subagent gating, and timer re-evaluation when a global
 setting or session override changes. `tests/rpc.test.ts` pins the snapshot,

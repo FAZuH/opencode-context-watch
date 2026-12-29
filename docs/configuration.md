@@ -12,17 +12,17 @@ The settings file is `settings.json` in `$OPENCODE_CONTEXT_WATCH_STATE_HOME` whe
 
 | Key | Default | What it does |
 | --- | --- | --- |
-| `warnPercent` | `0.77` | Warn when usage reaches this share of the model window. Accepts `77` for `0.77`. `null` turns this check off. |
+| `warnPercent` | `0.77` | Warn when usage reaches this share of the model window. Accepts `77` for `0.77`. `null` turns this check off. The warning is separate from the window auto-compaction. |
 | `warnTokens` | `150000` | Warn when the session reaches this many tokens. `null` turns this check off. |
-| `windowTokens` | none | Overrides the model's context window. |
+| `windowTokens` | none | Overrides the model's context window. Reaching it triggers window auto-compaction at the end of the current turn. |
 | `rearmPercent` | `5` | Log the warning again after usage rises this many percentage points. |
 | `rearmTokens` | `5000` | Log the warning again after usage rises this many more tokens. |
 | `verbose` | `false` | Log every warning to the OpenCode service log. |
 | `message` | built-in text | Warning text. Use `{usage}`, `{percent}`, `{tokens}`, and `{window}` as placeholders. |
 | `sidebar` | `true` | Show the Context Watch section in the TUI sidebar. |
 | `compactModel` | `null` | Model to run compaction with, as `{ providerID, id, variant? }`. `null` compacts with the session's own model. |
-| `compactSubagents` | `false` | Let warnings and `compact_context` work in subagent sessions. |
-| `thresholdCompact` | `true` | Allow threshold warnings and `compact_context`. `false` turns threshold compaction off and ignores `warnPercent` and `warnTokens`; idle compaction is separate. |
+| `compactSubagents` | `false` | Let threshold warnings, `compact_context`, and window auto-compaction work in subagent sessions. |
+| `thresholdCompact` | `true` | Allow threshold warnings, `compact_context`, and window auto-compaction. `false` turns threshold compaction off and ignores `warnPercent` and `warnTokens`; idle compaction is separate. |
 | `idleCompactMinutes` | `"auto"` | Minutes to wait, counted from when the last request was sent, before an idle session at or above `idleCompactMinTokens` compacts itself. `"auto"` waits 90% of the model's `cache.ttl`, or 4 minutes if the model has none. `0` turns idle compaction off. |
 | `idleCompactMinTokens` | `200000` | Minimum context tokens a session must end a turn with before idle compaction can arm. Must be a finite number `>= 0`; `0` removes the floor. |
 | `idleCompactByModel` | `{}` | Per-model waits, keyed by `"providerID/modelID"`. Overrides `idleCompactMinutes` for that model. `0` turns idle compaction off for that model. |
@@ -30,9 +30,17 @@ The settings file is `settings.json` in `$OPENCODE_CONTEXT_WATCH_STATE_HOME` whe
 
 Either warning check can turn the warning on. Turn one off with `null`. If the model window is unknown, only the token check applies.
 
-`thresholdCompact: false` turns threshold compaction off: no warning is injected, the sidebar reports the warning bands off, and `compact_context` is disabled. `warnPercent` and `warnTokens` keep their values for when it is turned back on. Idle compaction is controlled separately.
+`thresholdCompact: false` turns threshold compaction off: no warning is injected, the sidebar reports the warning bands off, `compact_context` is disabled, and the plugin does not auto-compact a session at its window. `warnPercent` and `warnTokens` keep their values for when it is turned back on. Idle compaction is controlled separately.
 
 `rearmPercent` and `rearmTokens` only control how often the warning is logged. They never stop the warning itself.
+
+## Window auto-compaction
+
+The warning stays at `warnPercent`/`warnTokens` so the agent can wrap up early. Separately, when a session's context reaches its effective window (`windowTokens` when set, otherwise the model's context window), the plugin compacts the session itself instead of waiting for the agent to call `compact_context`.
+
+The crossing is observed from the step and request samples, but the compaction runs only at the end of the current turn (`session.execution.succeeded`, `.failed`, or `.interrupted`). It never runs mid-turn or mid-tool-call. It reuses the `compact_context` path: `session.compact`, then the `continue` steer prompt, including the `compactModel` switch and restore lifecycle.
+
+It compacts once per crossing and does not start a second compaction while one is compacting, pending, or in flight. The latch re-arms after a compaction ends or fails, or when the session's sample drops below the window. It is gated by `thresholdCompact`; for subagent sessions it also follows `compactSubagents` (separately from `idleCompactSubagents`, which gates idle auto-compaction). Per-session overrides on the owner session apply to the session and its subagents as usual, read fresh at the turn end.
 
 ## Per-session overrides
 
