@@ -19,6 +19,8 @@ import type {
 	ModelRef,
 	PluginContext,
 	PluginEvent,
+	StepEvent,
+	StepMessage,
 	StepTokens,
 	ToolDefinition,
 } from "../src/types";
@@ -70,6 +72,7 @@ interface Fix {
 	models?: ModelInfo[];
 	modelListFails?: boolean;
 	hookFails?: boolean;
+	stepHookFails?: boolean;
 	rpc?: boolean;
 	tool?: boolean;
 	toolTransformFails?: boolean;
@@ -79,21 +82,11 @@ interface Fix {
 	sessionGetFails?: boolean;
 	noGet?: boolean;
 	noSwitchModel?: boolean;
-	noSynthetic?: boolean;
-	syntheticFails?: unknown;
 	switchModelFails?: (input: {
 		sessionID: string;
 		model: ModelRef;
 	}) => unknown;
 	promptFails?: unknown;
-}
-
-interface SyntheticCall {
-	sessionID: string;
-	text: string;
-	description?: string;
-	metadata?: Record<string, unknown>;
-	resume?: boolean;
 }
 
 interface StatusResult {
@@ -129,14 +122,14 @@ function fakeContext(fix: Fix = {}) {
 	const queue: PluginEvent[] = [];
 	let wake: (() => void) | undefined;
 	let signal: AbortSignal | undefined;
-	let hooks: ((event: ContextEvent) => void)[] = [];
+	let hooks: ((event: ContextEvent) => void | Promise<void>)[] = [];
+	let stepHooks: ((event: StepEvent) => void | Promise<void>)[] = [];
 	let disposals = 0;
 	let statusHandler: ((input: unknown) => Promise<unknown>) | undefined;
 	let snapshotHandler: ((input: unknown) => Promise<unknown>) | undefined;
 	let getSettingsHandler: ((input: unknown) => Promise<unknown>) | undefined;
 	let setSettingHandler: ((input: unknown) => Promise<unknown>) | undefined;
 	const emits: EmittedEvent[] = [];
-	const synthetics: SyntheticCall[] = [];
 	let toolDefinition: ToolDefinition | undefined;
 	let toolDisposals = 0;
 	const calls: {
@@ -176,23 +169,29 @@ function fakeContext(fix: Fix = {}) {
 				}
 			: {}),
 		session: {
-			hook: async (_name, callback) => {
-				if (fix.hookFails) throw new Error("hook boom");
-				hooks = [...hooks, callback];
+			hook: (async (
+				name: "context" | "experimental.step",
+				callback: (event: ContextEvent | StepEvent) => void | Promise<void>,
+			) => {
+				if (name === "experimental.step") {
+					if (fix.stepHookFails) throw new Error("step hook boom");
+					stepHooks = [
+						...stepHooks,
+						callback as (event: StepEvent) => void | Promise<void>,
+					];
+				} else {
+					if (fix.hookFails) throw new Error("hook boom");
+					hooks = [
+						...hooks,
+						callback as (event: ContextEvent) => void | Promise<void>,
+					];
+				}
 				return {
 					dispose: () => {
 						disposals++;
 					},
 				};
-			},
-			...(fix.noSynthetic
-				? {}
-				: {
-						synthetic: async (input: SyntheticCall) => {
-							synthetics.push(input);
-							if (fix.syntheticFails !== undefined) throw fix.syntheticFails;
-						},
-					}),
+			}) as PluginContext["session"]["hook"],
 			...(fix.noGet
 				? {}
 				: {
@@ -290,10 +289,20 @@ function fakeContext(fix: Fix = {}) {
 		return messages;
 	};
 
+	const step = async (
+		sessionID: string,
+		first = false,
+	): Promise<StepMessage[]> => {
+		const messages: StepMessage[] = [];
+		await stepHooks[0]?.({ sessionID, first, messages });
+		return messages;
+	};
+
 	return {
 		ctx,
 		emit,
 		request,
+		step,
 		status: async (sessionID: string): Promise<StatusResult> => {
 			if (!statusHandler) throw new Error("no status handler registered");
 			return (await statusHandler({ sessionID })) as StatusResult;
@@ -311,7 +320,6 @@ function fakeContext(fix: Fix = {}) {
 			return (await setSettingHandler(input)) as SettingsResult;
 		},
 		emits: () => emits,
-		synthetics: () => synthetics,
 		disposals: () => disposals,
 		aborted: () => signal?.aborted === true,
 		toolDefinition: () => toolDefinition,
@@ -516,23 +524,21 @@ describe("plugin setup", () => {
 		}
 	});
 
-	test("a warning crossing posts a session notice with the board notice shape", async () => {
+	test("a warning crossing adds a session notice to the step with the board notice shape", async () => {
 		const fake = await start({
 			options: { warnPercent: 0.8 },
 			models: MODELS,
 		});
-		await fake.emit(stepEnded("s1", { input: 90_000 }));
 		await fake.request({ sessionID: "s1" });
-		await drain();
-		expect(fake.synthetics()).toEqual([
+		await fake.emit(stepEnded("s1", { input: 90_000 }));
+		expect(await fake.step("s1")).toEqual([
 			{
-				sessionID: "s1",
 				description: "Context 90% (90,000/100,000 tokens)",
 				text: DEFAULTS.message,
 				metadata: { source: "context-watch" },
-				resume: false,
 			},
 		]);
+		expect(await fake.request({ sessionID: "s1" })).toHaveLength(1);
 	});
 
 	test("the injection repeats but the notice follows the rearm band", async () => {
@@ -540,45 +546,34 @@ describe("plugin setup", () => {
 			options: { warnPercent: 0.8 },
 			models: MODELS,
 		});
+		await fake.request({ sessionID: "s1" });
 		await fake.emit(stepEnded("s1", { input: 90_000 }));
+		expect(await fake.step("s1")).toHaveLength(1);
 		expect(await fake.request({ sessionID: "s1" })).toHaveLength(1);
+		expect(await fake.step("s1")).toEqual([]);
 		expect(await fake.request({ sessionID: "s1" })).toHaveLength(1);
-		await drain();
-		expect(fake.synthetics()).toHaveLength(1);
 
 		await fake.emit(stepEnded("s1", { input: 95_000 }));
-		expect(await fake.request({ sessionID: "s1" })).toHaveLength(1);
-		await drain();
-		expect(fake.synthetics()).toHaveLength(2);
-		expect(fake.synthetics()[1]?.description).toBe(
-			"Context 95% (95,000/100,000 tokens)",
-		);
-	});
-
-	test("a host without session notices still injects the warning", async () => {
-		const fake = await start({
-			options: { warnPercent: 0.8 },
-			models: MODELS,
-			noSynthetic: true,
-		});
-		await fake.emit(stepEnded("s1", { input: 90_000 }));
+		const notice = await fake.step("s1");
+		expect(notice).toHaveLength(1);
+		expect(notice[0]?.description).toBe("Context 95% (95,000/100,000 tokens)");
 		expect(await fake.request({ sessionID: "s1" })).toHaveLength(1);
 	});
 
-	test("a failing notice is logged and does not stop the warning", async () => {
+	test("a host without the step hook still injects the warning", async () => {
 		const error = spyOn(console, "error").mockImplementation(() => {});
 		try {
 			const fake = await start({
 				options: { warnPercent: 0.8 },
 				models: MODELS,
-				syntheticFails: new Error("notice boom"),
+				stepHookFails: true,
 			});
 			await fake.emit(stepEnded("s1", { input: 90_000 }));
 			expect(await fake.request({ sessionID: "s1" })).toHaveLength(1);
-			await drain();
+			expect(await fake.step("s1")).toEqual([]);
 			expect(
 				error.mock.calls.some((call) =>
-					String(call[0]).includes("notice failed"),
+					String(call[0]).includes("step hook unavailable"),
 				),
 			).toBe(true);
 		} finally {
@@ -685,15 +680,15 @@ describe("plugin setup", () => {
 		await expect(plugin.setup(fake.ctx)).rejects.toThrow("hook boom");
 		await drain();
 		expect(fake.aborted()).toBe(true);
-		expect(fake.disposals()).toBe(0);
+		expect(fake.disposals()).toBe(1);
 	});
 
-	test("cleanup aborts the event stream and disposes the registration", async () => {
+	test("cleanup aborts the event stream and disposes the registrations", async () => {
 		const fake = await start({ models: MODELS });
 		expect(fake.aborted()).toBe(false);
 		await fake.dispose();
 		expect(fake.aborted()).toBe(true);
-		expect(fake.disposals()).toBe(1);
+		expect(fake.disposals()).toBe(2);
 	});
 });
 
@@ -730,6 +725,7 @@ describe("subagent threshold behavior", () => {
 				sessionModel: { providerID: "acme", id: "big" },
 			});
 			await fake.emit(stepEnded("sub", { input: 60_000 }));
+			expect(await fake.step("sub")).toEqual([]);
 			expect(await fake.request({ sessionID: "sub" })).toEqual([]);
 			expect(log).not.toHaveBeenCalled();
 
@@ -741,6 +737,7 @@ describe("subagent threshold behavior", () => {
 			expect(fake.calls().switchModel).toEqual([]);
 
 			await fake.emit(stepEnded("root", { input: 60_000 }));
+			expect(await fake.step("root")).toHaveLength(1);
 			expect(await fake.request({ sessionID: "root" })).toHaveLength(1);
 		} finally {
 			log.mockRestore();
@@ -756,6 +753,7 @@ describe("subagent threshold behavior", () => {
 			sessionModel: { providerID: "acme", id: "big" },
 		});
 		await fake.emit(stepEnded("sub", { input: 60_000 }));
+		expect(await fake.step("sub")).toHaveLength(1);
 		const messages = await fake.request({ sessionID: "sub" });
 		expect(injectedText(messages)).toBe(DEFAULTS.message);
 

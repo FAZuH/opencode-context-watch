@@ -577,6 +577,53 @@ export default {
 			}
 		}
 
+		let stepRegistration: Registration | undefined;
+		try {
+			stepRegistration = await ctx.session.hook(
+				"experimental.step",
+				async (event) => {
+					try {
+						if (compacting.has(event.sessionID)) return;
+						const settings = readSettings(ctx.options);
+						const tokens = usageTotal(usage.get(event.sessionID));
+						if (tokens === undefined) return;
+						if (!settings.compactSubagents) {
+							const subagent = await subagents.isSubagent(event.sessionID);
+							if (compacting.has(event.sessionID)) return;
+							if (subagent) return;
+						}
+						const window = await windowOf(event.sessionID, settings);
+						const result = assess(
+							settings,
+							tokens,
+							window,
+							lastWarned.get(event.sessionID),
+						);
+						if (!result.shouldNotify) return;
+						const notice = warningNotice(
+							settings.message,
+							result.pct,
+							tokens,
+							window,
+						);
+						event.messages.push({
+							text: notice.text,
+							description: notice.description,
+							metadata: { source: "context-watch" },
+						});
+					} catch (err) {
+						console.error(`${PREFIX} notice failed:`, err);
+					}
+				},
+			);
+		} catch (err) {
+			// Hosts without the step hook still inject the transient warning.
+			console.error(
+				`${PREFIX} step hook unavailable, session notices disabled:`,
+				err,
+			);
+		}
+
 		const registration = await ctx.session
 			.hook("context", async (event) => {
 				idle.onRequest(event.sessionID);
@@ -610,25 +657,6 @@ export default {
 							`${PREFIX} ${event.sessionID} at ${usagePhrase(result.pct, tokens, window)}`,
 						);
 					}
-					if (typeof ctx.session.synthetic === "function") {
-						const notice = warningNotice(
-							settings.message,
-							result.pct,
-							tokens,
-							window,
-						);
-						try {
-							await ctx.session.synthetic({
-								sessionID: event.sessionID,
-								description: notice.description,
-								text: notice.text,
-								metadata: { source: "context-watch" },
-								resume: false,
-							});
-						} catch (err) {
-							console.error(`${PREFIX} notice failed:`, err);
-						}
-					}
 				}
 				// The appended message is never persisted, so the rearm must not gate
 				// it: every above-threshold request needs its own copy.
@@ -643,6 +671,7 @@ export default {
 				// tool registration running with nothing to dispose them.
 				cancel.abort();
 				toolRegistration?.dispose();
+				stepRegistration?.dispose();
 				subagents.clear();
 				await idle.cleanup();
 				throw err;
@@ -651,6 +680,7 @@ export default {
 		return async () => {
 			cancel.abort();
 			toolRegistration?.dispose();
+			stepRegistration?.dispose();
 			registration.dispose();
 			subagents.clear();
 			await idle.cleanup();

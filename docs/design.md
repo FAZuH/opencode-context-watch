@@ -12,7 +12,8 @@ decision and the supersession of ADR-001, ADR-002, and ADR-003.
 The base context rows were probed on OpenCode 2.0.16 (2026-09-25). The tool
 rows were probed on 2.3.0 (2026-11-20; see
 [the API findings](research/2026-11-20-compact-tool-api.md)); the model-switch
-and session-model rows come from the 2.3.0 promise API.
+and session-model rows come from the 2.3.0 promise API; the
+`experimental.step` hook row was live-probed on 2.6.7 (2026-12-29).
 
 | Member | Shape | Used for |
 |--------|-------|----------|
@@ -20,6 +21,7 @@ and session-model rows come from the 2.3.0 promise API.
 | `await ctx.model.list()` | `{ location, data: Model.Info[] }` — not a bare array | the model-window map |
 | `ctx.session.hook("context", cb)` | resolves `{ dispose() }`; event has `sessionID`, `model: { id, providerID, variant }`, `messages` | the per-request warning |
 | `event.messages` | mutable array; appending `{ role: "user", content: [{ type: "text", text }] }` is accepted | carrying the warning to the model |
+| `ctx.session.hook("experimental.step", cb)` | live-probed on 2.6.7 (2026-12-29); runs before the `context` hook of each step; event has `sessionID`, `first`, and a mutable `messages` array; pushing `{ text, description?, metadata? }` records a synthetic transcript entry and sends it to the model as a user message without enqueuing in the inbox, waking the session, or counting as a prompt | the warning session notice on a rearm rise |
 | `ctx.event.subscribe({ signal })` | async iterable of `{ type, data }`; `session.step.ended` data has `sessionID` and `tokens` | the usage cache and idle context/turn signal |
 | `session.execution.succeeded/failed/interrupted` | event stream entries carrying `data.sessionID` | arm the idle timer when a turn ends above the token threshold |
 | `session.status`, `session.execution.started`, `session.inbox.enqueued` | event stream entries carrying `data.sessionID`; `session.status` carries `status.type` `busy`, `retry`, or `idle` | cancel a pending idle timer; track session state (`session.status`) and execution start time (`session.execution.started`) |
@@ -33,7 +35,6 @@ and session-model rows come from the 2.3.0 promise API.
 | `await ctx.session.switchModel({ sessionID, model })` | `model: { providerID, id, variant? }`; applies from the next model call | switch to the compact model and restore the original |
 | `ctx.session.get({ sessionID })` | resolves the session record (wrapped as `{ data }` by the service client); its `model` is `{ id, providerID, variant }` (`id` may contain slashes, `variant` optional), optional `parentID` is a non-empty string for subagent sessions, `tokens` is cumulative, and `time` carries numeric epoch-ms `idle`/`busy` (busy > idle means busy; idle > busy means idle; a newly busy session has `busy` and no `idle`; boolean compatibility is kept) and `archived` | original model, window/status fallback, subagent detection, idle fire-time checks |
 | `await ctx.session.prompt({ sessionID, text, delivery: "steer" })` | admits a user message; rejects with `PromptConflictError` | post `continue` after manual `compact_context` summary only |
-| `await ctx.session.synthetic({ sessionID, text, description, metadata, resume })` | live-probed on 2.7.0 (2026-12-29); stores a synthetic transcript entry; `resume: false` keeps it from waking the model | the warning session notice on a rearm rise |
 
 A live read-only probe of `GET /api/session` on 2026-12-18 confirmed the
 session list envelope, epoch-ms `time.idle`/`time.busy` values (with no `busy`
@@ -64,6 +65,7 @@ setup ──► resolveOptions(ctx.options)          → log option problems onc
       ──► ctx.model.list().data                 → "providerID/modelID" → context window
       ──► idle controller + subagent resolver    → in-memory timers and cached parentID lookups
       ──► ctx.event.subscribe({ signal })       → usage, idle context/turn/activity/compaction events
+      ──► ctx.session.hook("experimental.step", cb) → readSettings → subagent gate → assess → push notice on rearm
       ──► ctx.session.hook("context", cb)       → readSettings → subagent gate → assess → append warning, cancel idle timer
       ──► ctx.tool.transform(cb)               → compact_context tool (live settings, pending overrides, subagent gate)
       ──► ctx.rpc.register(contract, handlers)  → status / idleStatus / snapshot / getSettings / setSetting + events
@@ -77,6 +79,12 @@ at setup.
 ```
 model request ──► session.step.ended ──► usage cache (per session)
                                 │
+step starts ──► "experimental.step" hook ──► usageTotal + model window ──► assess
+                                                                    │
+                                        rearm rise ─────────────────┤
+                                                                    ▼
+                                        push notice to step messages (persisted, no inbox)
+
 model request ──► "context" hook ──► usageTotal + model window ──► assess
                                                                     │
                                         above a band ───────────────┤
@@ -138,11 +146,20 @@ line is only visible in a real service log.
 logged at. A band re-logs only after rising `rearmPercent` points or
 `rearmTokens` tokens. **The rearm never gates the injection.**
 
-The same rearm rise posts one session notice via `ctx.session.synthetic`:
-`description` is the usage phrase (`Context 82% (82,000/100,000 tokens)`),
-`text` is the rendered warning, `metadata.source` is `"context-watch"`, and
-`resume: false` avoids waking the model. It is best-effort: a host without
-`session.synthetic` or a failing call still injects the warning.
+The same rearm rise posts one session notice by pushing a message into the
+`experimental.step` hook's `messages` array: `description` is the usage phrase
+(`Context 82% (82,000/100,000 tokens)`), `text` is the rendered warning, and
+`metadata.source` is `"context-watch"`. OpenCode records it in the transcript
+before the step and sends it to the model as a user message; it skips the
+inbox, so it never wakes the session or starts an extra model step. The step
+hook runs before the `context` hook, so the notice appears with the warning on
+the first request after the crossing. The `context` hook still owns the rearm
+update and verbose log, so a host without the step hook still injects the
+warning and logs the rearm without a notice.
+
+The notice is persisted in history, so the model sees its text on later
+requests as well as the transient warning injected on every above-threshold
+request.
 
 The appended message exists only in the current hook call's array — opencode
 never persists it, and the session loop re-reads messages from the store each
@@ -173,10 +190,11 @@ back to root/unknown so root sessions keep working.
 `compactSubagents` (boolean, default `false`) gates the normal threshold path,
 separately from `idleCompactSubagents` which gates idle auto-compaction:
 
-- With `false`, the `context` hook skips threshold assessment, warning
-  injection, `lastWarned` updates, and verbose logs for a subagent session
-  (usage/window tracking and compaction suppression still run, so sidebar
-  status stays accurate), and `compact_context` returns
+- With `false`, the `context` and `experimental.step` hooks skip threshold
+  assessment, warning injection, session notices, `lastWarned` updates, and
+  verbose logs for a subagent session (usage/window tracking and compaction
+  suppression still run, so sidebar status stays accurate), and
+  `compact_context` returns
   `compact_context is disabled for subagent sessions.` before calling
   `session.compact` or `session.prompt`.
 - With `true`, subagent sessions warn and compact exactly like root sessions.
