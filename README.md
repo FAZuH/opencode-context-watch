@@ -38,10 +38,10 @@ Add it to `opencode.json`:
 There is no command to run. When a session's context passes a warning threshold, the plugin adds a note to the agent's next request:
 
 ```
-[context-watch] Context is above this session's custom threshold set by the user.
+[context-watch] Context is 82% (82,000/100,000 tokens).
+Limits set for this session: warning at 77% of the 100,000-token window or 150,000 tokens; automatic compaction at 100,000 tokens.
 1. Persist only what your workflow requires: scratch space, memory, or task notes.
-2. Call the compact_context tool to compact and continue.
-If you do not, the plugin compacts this session automatically when the context reaches the window.
+2. Call the compact_context tool to compact now and continue. If you do not, the plugin compacts this session itself after the current turn ends, at the window.
 ```
 
 The agent reads the note, saves anything it needs, and can call `compact_context` early. If it does not, the plugin compacts the session itself once the context reaches the session's window (`windowTokens`, or the model's context window) after the current turn ends. It never compacts mid-turn or mid-tool-call, then posts `continue` so the agent picks the task back up.

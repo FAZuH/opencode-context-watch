@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { DEFAULTS } from "../src/config";
+import { renderMessage } from "../src/context";
 import plugin from "../src/index";
 import {
 	DEFAULT_SETTINGS,
@@ -396,6 +397,15 @@ const injectedText = (messages: ContextMessage[]) =>
 		.map((part) => part.text)
 		.join("\n");
 
+const defaultMessage = (
+	pct: number | undefined,
+	tokens: number,
+	window: number | undefined,
+	warnPercent: number | null,
+	warnTokens: number | null,
+) =>
+	renderMessage(DEFAULTS.message, pct, tokens, window, warnPercent, warnTokens);
+
 describe("plugin setup", () => {
 	test("warns once a completed step is over the percent band of the model window", async () => {
 		const fake = await start({
@@ -404,7 +414,9 @@ describe("plugin setup", () => {
 		});
 		await fake.emit(stepEnded("s1", { input: 90_000, output: 0 }));
 		const messages = await fake.request({ sessionID: "s1" });
-		expect(injectedText(messages)).toBe(DEFAULTS.message);
+		expect(injectedText(messages)).toBe(
+			defaultMessage(90, 90_000, 100_000, 0.8, DEFAULTS.warnTokens),
+		);
 	});
 
 	test("does not warn before any step has completed", async () => {
@@ -547,7 +559,7 @@ describe("plugin setup", () => {
 		});
 		await fake.emit(stepEnded("s1", { input: 2_000 }));
 		const text = injectedText(await fake.request({ sessionID: "s1" }));
-		expect(text).toBe(DEFAULTS.message);
+		expect(text).toBe(defaultMessage(undefined, 2_000, undefined, null, 1_000));
 	});
 
 	test("warns on every above-threshold request but logs only on a rearm rise", async () => {
@@ -583,7 +595,7 @@ describe("plugin setup", () => {
 		expect(await fake.step("s1")).toEqual([
 			{
 				description: "Context 90% (90,000/100,000 tokens)",
-				text: DEFAULTS.message,
+				text: defaultMessage(90, 90_000, 100_000, 0.8, DEFAULTS.warnTokens),
 				metadata: { source: "context-watch" },
 			},
 		]);
@@ -689,7 +701,8 @@ describe("plugin setup", () => {
 		const fake = await start({
 			options: {
 				warnPercent: 0.8,
-				message: "CWVERIFIED {percent} {tokens}/{window}",
+				message:
+					"CWVERIFIED {percent} {tokens}/{window} {warnPercent} {warnTokens}",
 			},
 			models: MODELS,
 		});
@@ -697,7 +710,9 @@ describe("plugin setup", () => {
 		const messages = await fake.request({ sessionID: "s1" });
 		expect(messages[0]).toEqual({
 			role: "user",
-			content: [{ type: "text", text: "CWVERIFIED 90 90,000/100,000" }],
+			content: [
+				{ type: "text", text: "CWVERIFIED 90 90,000/100,000 80 150,000" },
+			],
 		});
 	});
 
@@ -753,7 +768,9 @@ describe("subagent threshold behavior", () => {
 		});
 		await fake.emit(stepEnded("root-1", { input: 60_000 }));
 		const messages = await fake.request({ sessionID: "root-1" });
-		expect(injectedText(messages)).toBe(DEFAULTS.message);
+		expect(injectedText(messages)).toBe(
+			defaultMessage(60, 60_000, 100_000, 0.5, DEFAULTS.warnTokens),
+		);
 		const tool = fake.toolDefinition() as ToolDefinition;
 		const result = await tool.execute({}, { sessionID: "root-1" });
 		expect(fake.calls().compact).toEqual([{ sessionID: "root-1" }]);
@@ -804,7 +821,9 @@ describe("subagent threshold behavior", () => {
 		await fake.emit(stepEnded("sub", { input: 60_000 }));
 		expect(await fake.step("sub")).toHaveLength(1);
 		const messages = await fake.request({ sessionID: "sub" });
-		expect(injectedText(messages)).toBe(DEFAULTS.message);
+		expect(injectedText(messages)).toBe(
+			defaultMessage(60, 60_000, 100_000, 0.5, DEFAULTS.warnTokens),
+		);
 
 		const tool = fake.toolDefinition() as ToolDefinition;
 		const result = await tool.execute({}, { sessionID: "sub" });
@@ -957,7 +976,9 @@ describe("window threshold auto-compaction", () => {
 		expect(fake.calls().compact).toEqual([]);
 
 		const messages = await fake.request({ sessionID: "s1" });
-		expect(injectedText(messages)).toContain("automatically");
+		expect(injectedText(messages)).toContain(
+			"automatic compaction at 300,000 tokens",
+		);
 		expect(fake.calls().compact).toEqual([]);
 		expect(fake.calls().prompt).toEqual([]);
 
@@ -2484,11 +2505,18 @@ describe("session settings overrides RPC", () => {
 		await fake.emit(stepEnded("child", { input: 60_000 }));
 		await fake.emit(stepEnded("grand", { input: 60_000 }));
 		await fake.emit(stepEnded("otherChild", { input: 60_000 }));
+		const expected = defaultMessage(
+			60,
+			60_000,
+			100_000,
+			0.5,
+			DEFAULTS.warnTokens,
+		);
 		expect(injectedText(await fake.request({ sessionID: "child" }))).toBe(
-			DEFAULTS.message,
+			expected,
 		);
 		expect(injectedText(await fake.request({ sessionID: "grand" }))).toBe(
-			DEFAULTS.message,
+			expected,
 		);
 		expect(await fake.request({ sessionID: "otherChild" })).toEqual([]);
 		const tool = fake.toolDefinition() as ToolDefinition;

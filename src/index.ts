@@ -928,6 +928,8 @@ export default {
 							result.pct,
 							tokens,
 							window,
+							settings.warnPercent,
+							settings.warnTokens,
 						);
 						event.messages.push({
 							text: notice.text,
@@ -987,7 +989,14 @@ export default {
 				// it: every above-threshold request needs its own copy.
 				event.messages.push(
 					warningMessage(
-						renderMessage(settings.message, result.pct, tokens, window),
+						renderMessage(
+							settings.message,
+							result.pct,
+							tokens,
+							window,
+							settings.warnPercent,
+							settings.warnTokens,
+						),
 					),
 				);
 			})

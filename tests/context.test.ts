@@ -111,39 +111,81 @@ describe("assess", () => {
 describe("renderMessage", () => {
 	test("substitutes every placeholder", () => {
 		expect(
-			renderMessage("{percent}% {tokens}/{window}", 82.4, 1500, 2000),
-		).toBe("82% 1,500/2,000");
+			renderMessage(
+				"{percent}% {tokens}/{window} warn {warnPercent}%/{warnTokens}",
+				82.4,
+				1500,
+				2000,
+				0.8,
+				1_000_000,
+			),
+		).toBe("82% 1,500/2,000 warn 80%/1,000,000");
+	});
+
+	test("renders warning thresholds with values", () => {
+		expect(
+			renderMessage(
+				"{warnPercent}%/{warnTokens}",
+				29,
+				300_000,
+				1_048_576,
+				0.77,
+				150_000,
+			),
+		).toBe("77%/150,000");
+	});
+
+	test("renders off for a null warning threshold", () => {
+		expect(
+			renderMessage(
+				"{warnPercent}%/{warnTokens}",
+				29,
+				300_000,
+				1_048_576,
+				null,
+				null,
+			),
+		).toBe("off%/off");
 	});
 
 	test("reports an unknown window instead of NaN", () => {
 		expect(
-			renderMessage("{percent}%/{window}", undefined, 1500, undefined),
-		).toBe("0%/unknown");
+			renderMessage(
+				"{percent}%/{window} {warnPercent}%/{warnTokens}",
+				undefined,
+				1500,
+				undefined,
+				0.8,
+				1_000,
+			),
+		).toBe("0%/unknown 80%/1,000");
 	});
 
 	test("renders {usage} with both counts when the window is known", () => {
-		expect(renderMessage("at {usage}", 29, 300_000, 1_048_576)).toBe(
-			"at 29% (300,000/1,048,576 tokens)",
-		);
+		expect(
+			renderMessage("at {usage}", 29, 300_000, 1_048_576, 0.77, 150_000),
+		).toBe("at 29% (300,000/1,048,576 tokens)");
 	});
 
 	test("renders {usage} as tokens alone without a window", () => {
-		expect(renderMessage("at {usage}", undefined, 300_000, undefined)).toBe(
-			"at 300,000 tokens",
-		);
+		expect(
+			renderMessage("at {usage}", undefined, 300_000, undefined, 0.77, 150_000),
+		).toBe("at 300,000 tokens");
 	});
 });
 
 describe("warningNotice", () => {
 	test("carries the usage phrase and the rendered warning", () => {
-		expect(warningNotice("at {usage}", 82.4, 1500, 2000)).toEqual({
+		expect(warningNotice("at {usage}", 82.4, 1500, 2000, 0.8, 1_000)).toEqual({
 			description: "Context 82% (1,500/2,000 tokens)",
 			text: "at 82% (1,500/2,000 tokens)",
 		});
 	});
 
 	test("names only the token count without a window", () => {
-		expect(warningNotice("at {usage}", undefined, 300_000, undefined)).toEqual({
+		expect(
+			warningNotice("at {usage}", undefined, 300_000, undefined, null, null),
+		).toEqual({
 			description: "Context 300,000 tokens",
 			text: "at 300,000 tokens",
 		});

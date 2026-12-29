@@ -173,10 +173,13 @@ describe("resolveOptions", () => {
 	test("the default message uses the compact_context tool, not a shell command", () => {
 		expect(DEFAULTS.message).toContain("compact_context");
 		expect(DEFAULTS.message).toContain(
-			"2. Call the compact_context tool to compact and continue.",
+			"2. Call the compact_context tool to compact now and continue.",
 		);
 		expect(DEFAULTS.message).toContain(
-			"the plugin compacts this session automatically when the context reaches the window",
+			"the plugin compacts this session itself after the current turn ends, at the window",
+		);
+		expect(DEFAULTS.message).toContain(
+			"warning at {warnPercent}% of the {window}-token window or {warnTokens} tokens; automatic compaction at {window} tokens",
 		);
 		expect(DEFAULTS.message).not.toMatch(/continuation message/i);
 		expect(DEFAULTS.message).not.toContain("opencode api");
