@@ -1607,6 +1607,28 @@ describe("live settings changes re-evaluate armed timers", () => {
 		expect(compactedIds(fake)).toEqual(["child-a"]);
 	});
 
+	test("turning the gate on while the timeout is 0 keeps a subagent deferred until the timeout rises", async () => {
+		const fake = await start({
+			rpc: true,
+			options: { idleCompactMinutes: 0, idleCompactSubagents: false },
+			sessions: [withRecord("sub", { parentID: "parent" })],
+		});
+		await schedule(fake, "sub");
+		await fake.writeSetting("idleCompactSubagents", true);
+		expect(await fake.idleStatus("sub")).toEqual({ ok: true, idle: OFF });
+		await fake.writeSetting("idleCompactMinutes", 5);
+		expect(await fake.idleStatus("sub")).toMatchObject({
+			ok: true,
+			idle: {
+				armed: true,
+				minutes: 5,
+				deadline: BASE + 5 * MINUTE,
+			},
+		});
+		await fake.advance(5 * MINUTE);
+		expect(compactedIds(fake)).toEqual(["sub"]);
+	});
+
 	test("a session override idleCompactMinutes of 0 cancels only that session's timer", async () => {
 		const fake = await start({
 			rpc: true,

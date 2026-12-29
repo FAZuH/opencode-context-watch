@@ -775,12 +775,12 @@ async function onSettingsChanged(member: IdleMember): Promise<void> {
 			member.deferredSubagents.delete(sessionID);
 			continue;
 		}
-		if (!fetched?.parentID) {
+		if (!fetched) continue;
+		if (!fetched.parentID) {
 			member.deferredSubagents.delete(sessionID);
 			continue;
 		}
 		if (!settings.idleCompactSubagents) continue;
-		member.deferredSubagents.delete(sessionID);
 		if (
 			member.compacting.has(sessionID) ||
 			member.pending.has(sessionID) ||
@@ -791,11 +791,16 @@ async function onSettingsChanged(member: IdleMember): Promise<void> {
 		}
 		const timing = await idleTiming(member, settings, fetched.session.model);
 		if (member.stopped) return;
+		// Keep the deferred mark while the timeout is 0 so raising it can arm.
 		if (!timing || !(timing.intervalMs > 0)) continue;
 		const now = Date.now();
 		const due = sent + timing.intervalMs;
 		// A cache that expired while the gate was off cannot be compacted warm.
-		if (now >= due && now >= sent + timing.lifetimeMs) continue;
+		if (now >= due && now >= sent + timing.lifetimeMs) {
+			member.deferredSubagents.delete(sessionID);
+			continue;
+		}
+		member.deferredSubagents.delete(sessionID);
 		armTimer(member, sessionID, due, sent, timing.intervalMs / 60_000);
 	}
 }

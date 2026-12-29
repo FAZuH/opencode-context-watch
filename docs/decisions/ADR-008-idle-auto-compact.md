@@ -6,7 +6,9 @@ Accepted. Extends [ADR-005](ADR-005-self-compact-tool.md) and reuses the
 compact-model override from [ADR-007](ADR-007-compact-model-override.md).
 Amended 2026-12-18 to replace sweeps/watermarks with memory-only timers after
 the mass historical compaction incident. The timer's start and default are
-amended by [ADR-010](ADR-010-idle-timer-follows-warming.md).
+amended by [ADR-010](ADR-010-idle-timer-follows-warming.md). Amended 2026-12-29
+to check the subagent gate before arming and to re-arm deferred subagents when a
+live settings or per-session override change turns the gate on.
 
 ## Date
 
@@ -75,9 +77,10 @@ Add two settings with the other context-watch settings:
   rejected.
 - `idleCompactSubagents`: boolean, default `false`. When `true`, a
   subagent session (`parentID` non-empty, top-level or `{ data }` envelope)
-  is eligible for idle auto-compaction; when `false` it is skipped at timer
-  fire. This is separate from the normal threshold setting `compactSubagents`
-  ([ADR-009](ADR-009-compact-subagents.md)).
+  is eligible for idle auto-compaction; when `false` a subagent turn end is
+  not armed and is remembered as deferred, and the gate is also re-checked at
+  timer fire. This is separate from the normal threshold setting
+  `compactSubagents` ([ADR-009](ADR-009-compact-subagents.md)).
 
 Settings layer stored values over `ctx.options` over defaults like every other
 key, appear in `getSettings` / `setSetting` / `settingsChanged`, and are
@@ -100,7 +103,19 @@ silently assuming the global timeout. When `idleCompactByModel` is empty the
 global `idleCompactMinutes` applies independent of model and no model lookup is
 needed. A positive effective timeout arms one `unref()`'d timer for that
 timeout; below-threshold sessions, timeout `0`, and sessions already compacting
-do not get a timer.
+do not get a timer. The subagent gate is checked before arming: a subagent with
+`idleCompactSubagents` false is not armed and is added to `deferredSubagents`
+instead, so it never shows a countdown that would end in nothing.
+
+On any live settings or session-override change the plugin re-evaluates armed
+timers against each session's effective settings (cancelling timers whose
+timeout became `0` or whose subagent gate turned off, and moving deadlines when
+the timeout changed) and checks `deferredSubagents`. When the gate is now on,
+the effective timeout is positive, and the prompt cache is still alive, the
+subagent is armed from its original request time. A zero timeout or a
+transiently unavailable session lookup keeps the deferred mark so a later
+timeout change can still arm it. Lowering `idleCompactMinTokens` never arms
+already-ended sessions; only the next turn end arms those.
 
 Activity cancels a pending timer and bumps the epoch:
 `session.status` with busy or retry, `session.execution.started`,
@@ -194,8 +209,10 @@ the per-model map keeps the default simple while allowing overrides.
 - The plugin does not read or write idle watermarks, so removing
   `ctx.storage` loses no idle state and no storage warning path remains.
 - `idleCompactSubagents` defaults to skipping subagents while allowing an
-  explicit opt-in; the normal threshold path uses `compactSubagents`
-  separately.
+  explicit opt-in; subagent timers are not armed while it is off, and turning
+  it on through a global setting or per-session override arms an already-idle
+  subagent if its prompt cache is still alive. The normal threshold path uses
+  `compactSubagents` separately.
 - `compactModel` applies to both manual `compact_context` and idle
   auto-compaction; host threshold auto-compaction remains unoverridden and
   outside plugin control.

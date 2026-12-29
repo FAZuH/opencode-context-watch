@@ -296,10 +296,13 @@ removes the session entry; resetting the last session removes the
 
 Ownership is resolved through `SubagentResolver.ownerOf`: it walks `parentID`
 with cached `session.get` lookups (bounded to avoid cycles) to the top-level
-ancestor, which owns the overrides. `resolveSession` in `src/index.ts` caches
-`{ ownerID, isSubagent, ownerTitle, model }` per session; `session.deleted`
-clears entries for the session and its children. A missing or failing lookup
-falls back to the session itself as root.
+ancestor, which owns the overrides. `ownerOf` reports `complete: true` only when
+the walk reached a confirmed root record; a missing or failing lookup, depth
+limit, or cycle returns `{ ownerID: sessionID, complete: false }` and is not
+cached, so the next resolution retries. `resolveSession` in `src/index.ts`
+caches `{ ownerID, isSubagent, ownerTitle }` per session only for a completed
+walk; `session.deleted` clears entries for the session and its children. A
+missing or failing lookup falls back to the session itself as root.
 
 Effective settings for a session are `{ ...resolvedGlobal, ...ownerOverrides }`.
 `resolvedGlobal` resolves `idleCompactMinutes` by model: the session's model
@@ -311,7 +314,12 @@ entry points (context hook, `compact_context`, `status`, snapshot, RPC), while
 `effectiveSettingsSync` uses the cached owner for the synchronous idle
 `getSettings(sessionID)` contract. On a settings or override change,
 `resolveTrackedSessions` refreshes the owner cache for every tracked session
-before `idle.onSettingsChanged` runs.
+before `idle.onSettingsChanged` runs. The resolved cache does not store the
+session model; `getSessionSettings` reads the current model with a fresh
+`session.get` whenever `idleCompactByModel` is non-empty, so its by-model
+`global` view follows a model switch. `sidebar` is read only as a global
+setting by the TUI; a stored per-session `sidebar` override is reported but has
+no per-session effect.
 
 RPC surface:
 
@@ -390,11 +398,14 @@ timers whose tracked context is below the new `idleCompactMinTokens` or whose
 effective timeout became zero are cancelled at once; timers still eligible keep
 their deadline unless the timeout changed and re-armed them; a subagent timer
 whose gate turned off is cancelled and deferred. It then checks
-`deferredSubagents`: when the gate is now on and the prompt cache is still
-alive, the subagent is armed from its original request time. This is what makes
-turning on `idleCompactSubagents` through a global setting or a parent session
-override start a timer for a subagent that was already idle. Lowering the floor
-never arms already-ended or historical sessions; only the next turn end arms.
+`deferredSubagents`: when the gate is now on, the effective timeout is
+positive, and the prompt cache is still alive, the subagent is armed from its
+original request time. A zero timeout or a transiently failing session lookup
+keeps the deferred mark so a later timeout change or retry can still arm it.
+This is what makes turning on `idleCompactSubagents` through a global setting
+or a parent session override start a timer for a subagent that was already
+idle. Lowering the floor never arms already-ended or historical sessions; only
+the next turn end arms.
 `idleStatus.minTokens` reports the effective `idleCompactMinTokens` whether a
 timer is armed or not, read from live settings on every status call.
 
@@ -630,9 +641,10 @@ toggle, failed-compaction no-retry, and the no-continue compact-model path.
 Never hand-edit or delete it here. Change it centrally and run
 `./sync.sh push typescript opencode-context-watch`.
 
-`tests/subagent.test.ts` covers parentID detection, owner walking, and lookup
-caching; `tests/settings.test.ts` covers session-override storage, validation,
-null values, resets, and deletion cleanup; `tests/plugin.test.ts` covers
+`tests/subagent.test.ts` covers parentID detection, owner walking (nested
+chains, failing parents, cycles), and lookup caching; `tests/settings.test.ts`
+covers session-override storage, validation, null values, resets, and deletion
+cleanup; `tests/plugin.test.ts` covers
 `compactSubagents` warning and tool gates, live toggling, fallback, cache
 clearing on deletion, session-override RPCs (set/read/reset, per-session
 isolation, nested subagent inheritance, by-model global resolution, change

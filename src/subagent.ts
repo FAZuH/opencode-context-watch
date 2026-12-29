@@ -35,6 +35,8 @@ const hasSessionRecord = (response: unknown): boolean => {
 export interface SessionOwner {
 	ownerID: string;
 	isSubagent: boolean;
+	/** True only when the walk reached a confirmed root session record. */
+	complete: boolean;
 }
 
 export interface SubagentResolver {
@@ -85,17 +87,25 @@ export function createSubagentResolver(
 		async ownerOf(sessionID: string): Promise<SessionOwner> {
 			let current = sessionID;
 			let isSubagent = false;
+			let complete = false;
 			const seen = new Set<string>();
 			for (let depth = 0; depth < 16; depth++) {
 				if (!current || seen.has(current)) break;
 				seen.add(current);
 				const info = await infoOf(current);
-				const parentID = info?.parentID;
-				if (!parentID) break;
+				if (info === undefined) break;
+				const parentID = info.parentID;
+				if (!parentID) {
+					complete = true;
+					break;
+				}
 				isSubagent = true;
 				current = parentID;
 			}
-			return { ownerID: current, isSubagent };
+			// An incomplete walk retries next time instead of caching a wrong owner.
+			return complete
+				? { ownerID: current, isSubagent, complete: true }
+				: { ownerID: sessionID, isSubagent, complete: false };
 		},
 		forget(sessionID: string): void {
 			cache.delete(sessionID);

@@ -81,6 +81,7 @@ interface Fix {
 	sessionModel?: ModelRef;
 	parentIDs?: Record<string, string>;
 	sessionGetFails?: boolean;
+	getFailure?: (sessionID: string) => unknown;
 	noGet?: boolean;
 	noSwitchModel?: boolean;
 	switchModelFails?: (input: {
@@ -218,6 +219,8 @@ function fakeContext(fix: Fix = {}) {
 						get: async (input: { sessionID: string }) => {
 							getCalls += 1;
 							if (fix.sessionGetFails) throw new Error("session get boom");
+							const failure = fix.getFailure?.(input.sessionID);
+							if (failure !== undefined) throw failure;
 							const parentID = fix.parentIDs?.[input.sessionID];
 							return {
 								data: {
@@ -2014,6 +2017,101 @@ describe("session settings overrides RPC", () => {
 		});
 		expect(other.global.idleCompactMinutes).toBe(30);
 		expect(other.effective.idleCompactMinutes).toBe(30);
+	});
+
+	test("a failing parent lookup is not cached and retries to the root", async () => {
+		let failParent = true;
+		const fake = await start({
+			options: { ...OPTIONS, idleCompactMinutes: 10 },
+			models: MODELS,
+			rpc: true,
+			parentIDs: { g: "c", c: "r" },
+			getFailure: (sessionID) =>
+				sessionID === "c" && failParent
+					? new Error("parent get boom")
+					: undefined,
+		});
+		await fake.emit({
+			type: "session.created",
+			data: { sessionID: "r", title: "Root" },
+		});
+		expect(
+			await fake.setSessionOverride({
+				sessionID: "r",
+				key: "idleCompactMinutes",
+				value: 7,
+			}),
+		).toEqual({ ok: true });
+
+		const incomplete = (await fake.getSessionSettings({
+			sessionID: "g",
+		})) as SessionSettingsView;
+		expect(incomplete).toMatchObject({
+			ok: true,
+			ownerSessionID: "g",
+			isSubagent: true,
+			overrides: {},
+			overrideCount: 0,
+		});
+		expect(incomplete.effective.idleCompactMinutes).toBe(10);
+
+		failParent = false;
+		const healed = (await fake.getSessionSettings({
+			sessionID: "g",
+		})) as SessionSettingsView;
+		expect(healed).toMatchObject({
+			ok: true,
+			ownerSessionID: "r",
+			ownerTitle: "Root",
+			isSubagent: true,
+			overrides: { idleCompactMinutes: 7 },
+			overrideCount: 1,
+		});
+		expect(healed.effective.idleCompactMinutes).toBe(7);
+
+		expect(
+			await fake.setSessionOverride({
+				sessionID: "g",
+				key: "verbose",
+				value: true,
+			}),
+		).toEqual({ ok: true });
+		expect(readSettingsState(undefined).overrides).toEqual({
+			r: { idleCompactMinutes: 7, verbose: true },
+		});
+		expect(
+			fake
+				.emits()
+				.filter((event) => event.type === "overridesChanged")
+				.at(-1)?.data,
+		).toEqual({
+			sessionID: "r",
+			overrides: { idleCompactMinutes: 7, verbose: true },
+			count: 2,
+		});
+	});
+
+	test("getSessionSettings reads the current session model after a switch", async () => {
+		const fake = await start({
+			options: {
+				...OPTIONS,
+				idleCompactMinutes: 10,
+				idleCompactByModel: { "acme/big": 30, "acme/fast": 45 },
+			},
+			models: MODELS,
+			rpc: true,
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		const before = (await fake.getSessionSettings({
+			sessionID: "s1",
+		})) as SessionSettingsView;
+		expect(before.global.idleCompactMinutes).toBe(30);
+		fake.setSessionModel({ providerID: "acme", id: "fast" });
+		const after = (await fake.getSessionSettings({
+			sessionID: "s1",
+		})) as SessionSettingsView;
+		expect(after.global.idleCompactMinutes).toBe(45);
+		expect(after.effective.idleCompactMinutes).toBe(45);
 	});
 
 	test("global by-model falls back to general minutes for a model without an entry", async () => {

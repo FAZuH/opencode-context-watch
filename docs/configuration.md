@@ -63,6 +63,11 @@ check or model switch off); it is not a reset. Use the reset calls below to
 remove an override. Editing the file directly works because it is read fresh on
 every request.
 
+Any setting key may be stored. The panel edits only the eight session-relevant
+keys; `sidebar` is read only as a global setting by the TUI, so a per-session
+`sidebar` override is stored and reported in the override count but has no
+per-session effect.
+
 The `context-watch` RPC exposes the same operations:
 
 | Method | Input | What it does |

@@ -50,7 +50,7 @@ import {
 	sessionRecordOf,
 } from "./snapshot";
 import { type ContextStatus, contextStatus } from "./status";
-import { createSubagentResolver } from "./subagent";
+import { type SessionOwner, createSubagentResolver } from "./subagent";
 import type {
 	ModelRef,
 	PluginContext,
@@ -224,7 +224,6 @@ export default {
 			ownerID: string;
 			isSubagent: boolean;
 			ownerTitle?: string;
-			model?: ModelRef;
 		}
 		const resolvedSessions = new Map<string, ResolvedSession>();
 
@@ -233,7 +232,11 @@ export default {
 		): Promise<ResolvedSession> => {
 			const cached = resolvedSessions.get(sessionID);
 			if (cached) return cached;
-			let owner = { ownerID: sessionID, isSubagent: false };
+			let owner: SessionOwner = {
+				ownerID: sessionID,
+				isSubagent: false,
+				complete: false,
+			};
 			try {
 				owner = await subagents.ownerOf(sessionID);
 			} catch {}
@@ -242,27 +245,32 @@ export default {
 				owner.ownerID === sessionID
 					? info
 					: await subagents.info(owner.ownerID);
+			const ownerTitle =
+				ownerInfo?.title ?? sessionMeta.get(owner.ownerID)?.title;
 			const resolved: ResolvedSession = {
 				ownerID: owner.ownerID,
 				isSubagent: owner.isSubagent,
-				...(ownerInfo?.title !== undefined
-					? { ownerTitle: ownerInfo.title }
-					: sessionMeta.get(owner.ownerID)?.title !== undefined
-						? { ownerTitle: sessionMeta.get(owner.ownerID)?.title }
-						: {}),
-				...(info?.model !== undefined ? { model: info.model } : {}),
+				...(ownerTitle !== undefined ? { ownerTitle } : {}),
 			};
-			if (info !== undefined || owner.isSubagent) {
-				resolvedSessions.set(sessionID, resolved);
-			}
+			// Only a confirmed root walk is stable enough to cache.
+			if (owner.complete) resolvedSessions.set(sessionID, resolved);
 			return resolved;
 		};
 
-		const modelOf = (
+		const modelOf = (sessionID: string): ModelRef | undefined =>
+			sessionMeta.get(sessionID)?.model;
+
+		const freshModelOf = async (
 			sessionID: string,
-			resolved: ResolvedSession | undefined,
-		): ModelRef | undefined =>
-			resolved?.model ?? sessionMeta.get(sessionID)?.model;
+		): Promise<ModelRef | undefined> => {
+			if (typeof ctx.session.get === "function") {
+				try {
+					const metadata = metadataFrom(await ctx.session.get({ sessionID }));
+					if (metadata.model !== undefined) return metadata.model;
+				} catch {}
+			}
+			return modelOf(sessionID);
+		};
 
 		const globalForModel = (
 			global: ContextWatchSettings,
@@ -378,7 +386,7 @@ export default {
 					...base,
 					reason: idleNoTimerReason({
 						settings,
-						model: meta.model ?? modelOf(sessionID, resolved),
+						model: meta.model ?? modelOf(sessionID),
 						isSubagent,
 						busy:
 							stateName === "busy" ||
@@ -569,7 +577,10 @@ export default {
 						const resolved = await resolveSession(sessionID);
 						const state = readSettingsState(ctx.options);
 						const overrides = state.overrides[resolved.ownerID] ?? {};
-						const model = modelOf(sessionID, resolved);
+						const model =
+							Object.keys(state.global.idleCompactByModel).length > 0
+								? await freshModelOf(sessionID)
+								: modelOf(sessionID);
 						const ownerTitle =
 							sessionMeta.get(resolved.ownerID)?.title ?? resolved.ownerTitle;
 						const resolvedGlobal = globalForModel(state.global, model);
