@@ -472,7 +472,7 @@ describe("idle auto-compaction", () => {
 		const fake = await start({
 			sessions: [withRecord("s1", { time: { idle: BASE - MINUTE } })],
 		});
-		expect(fake.hookNames).toEqual(["context"]);
+		expect(fake.hookNames).toEqual(["experimental.step", "context"]);
 		await fake.emit(stepEnded("s1", highTokens()));
 		await fake.emit(sessionEvent("session.idle", "s1"));
 		await fake.advance(10 * MINUTE);
@@ -949,7 +949,7 @@ describe("idle auto-compaction", () => {
 		expect(fake.calls.compact).toEqual([]);
 		expect(fake.storageCalls).toEqual([]);
 		expect(fake.listCalls).toEqual([]);
-		expect(fake.hookNames).toEqual(["context"]);
+		expect(fake.hookNames).toEqual(["experimental.step", "context"]);
 	});
 
 	test("cleanup during an in-flight switch restores the model and does not compact", async () => {

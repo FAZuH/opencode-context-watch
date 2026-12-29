@@ -125,6 +125,28 @@ export function renderMessage(
 		.replaceAll("{window}", window?.toLocaleString() ?? "unknown");
 }
 
+/** The session notice shown to the user when a warning band rearms. */
+export interface WarningNotice {
+	description: string;
+	text: string;
+}
+
+/**
+ * The notice for a warning crossing: a one-line usage summary plus the
+ * rendered warning as the tooltip body.
+ */
+export function warningNotice(
+	template: string,
+	pct: number | undefined,
+	tokens: number,
+	window: number | undefined,
+): WarningNotice {
+	return {
+		description: `Context ${usagePhrase(pct, tokens, window)}`,
+		text: renderMessage(template, pct, tokens, window),
+	};
+}
+
 /**
  * The synthetic message carrying the warning to the model. It lives only in
  * the current hook call's array — opencode never persists it — so the caller

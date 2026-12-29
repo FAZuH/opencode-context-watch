@@ -1,8 +1,9 @@
 /**
  * Narrow structural types for the OpenCode V2 plugin context members this
  * plugin calls. Verified against OpenCode 2.0.16 on 2026-09-25; session list
- * and time fields live-probed on 2026-12-18 (GET /api/session). Widen them
- * only from a live probe, never from a package type.
+ * and time fields live-probed on 2026-12-18 (GET /api/session);
+ * `experimental.step` hook live-probed on OpenCode 2.6.7 (2026-12-29). Widen
+ * them only from a live probe, never from a package type.
  */
 
 export interface StepTokens {
@@ -85,6 +86,20 @@ export interface RpcRegistration {
 	};
 }
 
+/** A message pushed in the `experimental.step` hook (live probe 2026-12-29). */
+export interface StepMessage {
+	text: string;
+	description?: string;
+	metadata?: Record<string, unknown>;
+}
+
+/** Input to the `experimental.step` hook (live probe 2026-12-29, OpenCode 2.6.7). */
+export interface StepEvent {
+	sessionID: string;
+	first: boolean;
+	messages: StepMessage[];
+}
+
 export interface SessionCommands {
 	get?(input: { sessionID: string }): Promise<unknown>;
 	list?(input?: { cursor?: string; limit?: number }): Promise<unknown>;
@@ -130,6 +145,10 @@ export interface PluginContext {
 		hook(
 			name: "context",
 			callback: (event: ContextEvent) => void | Promise<void>,
+		): Promise<Registration>;
+		hook(
+			name: "experimental.step",
+			callback: (event: StepEvent) => void | Promise<void>,
 		): Promise<Registration>;
 	} & SessionCommands;
 	storage?: Storage;
