@@ -18,7 +18,7 @@ The settings file is `settings.json` in `$OPENCODE_CONTEXT_WATCH_STATE_HOME` whe
 | `rearmPercent` | `5` | Log the warning again after usage rises this many percentage points. |
 | `rearmTokens` | `5000` | Log the warning again after usage rises this many more tokens. |
 | `verbose` | `false` | Log every warning to the OpenCode service log. |
-| `message` | built-in text | Warning text. Use `{usage}`, `{percent}`, `{tokens}`, and `{window}` as placeholders. |
+| `message` | built-in text | Warning text. Use `{usage}`, `{percent}`, `{tokens}`, `{window}`, `{warnPercent}`, and `{warnTokens}` as placeholders. |
 | `sidebar` | `true` | Show the Context Watch section in the TUI sidebar. |
 | `compactModel` | `null` | Model to run compaction with, as `{ providerID, id, variant? }`. `null` compacts with the session's own model. |
 | `compactSubagents` | `false` | Let threshold warnings, `compact_context`, and window auto-compaction work in subagent sessions. |

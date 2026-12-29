@@ -108,21 +108,33 @@ export function usagePhrase(
 }
 
 /**
- * Render the warning template, substituting `{usage}`, `{percent}`, `{tokens}`
- * and `{window}`. `{usage}` carries the whole size phrase: percent plus both
- * counts when the window is known, tokens alone when it is not.
+ * Render the warning template, substituting `{usage}`, `{percent}`, `{tokens}`,
+ * `{window}`, `{warnPercent}` and `{warnTokens}`. `{usage}` carries the whole
+ * size phrase: percent plus both counts when the window is known, tokens alone
+ * when it is not. `{warnPercent}` and `{warnTokens}` render `off` when that
+ * warning band is disabled.
  */
 export function renderMessage(
 	template: string,
 	pct: number | undefined,
 	tokens: number,
 	window: number | undefined,
+	warnPercent: number | null,
+	warnTokens: number | null,
 ): string {
 	return template
 		.replaceAll("{usage}", usagePhrase(pct, tokens, window))
 		.replaceAll("{percent}", String(Math.round(pct ?? 0)))
 		.replaceAll("{tokens}", tokens.toLocaleString())
-		.replaceAll("{window}", window?.toLocaleString() ?? "unknown");
+		.replaceAll("{window}", window?.toLocaleString() ?? "unknown")
+		.replaceAll(
+			"{warnPercent}",
+			warnPercent === null ? "off" : String(Math.round(warnPercent * 100)),
+		)
+		.replaceAll(
+			"{warnTokens}",
+			warnTokens === null ? "off" : warnTokens.toLocaleString(),
+		);
 }
 
 /** The session notice shown to the user when a warning band rearms. */
@@ -140,10 +152,12 @@ export function warningNotice(
 	pct: number | undefined,
 	tokens: number,
 	window: number | undefined,
+	warnPercent: number | null,
+	warnTokens: number | null,
 ): WarningNotice {
 	return {
 		description: `Context ${usagePhrase(pct, tokens, window)}`,
-		text: renderMessage(template, pct, tokens, window),
+		text: renderMessage(template, pct, tokens, window, warnPercent, warnTokens),
 	};
 }
 

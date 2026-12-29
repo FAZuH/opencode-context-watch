@@ -599,7 +599,7 @@ session ID) and never treat `null` as reset.
 | `rearmPercent` | `5` | Re-log after this many percentage-point rise. |
 | `rearmTokens` | `5000` | Re-log after this many more tokens. |
 | `verbose` | `false` | Log every context warning to the service log. |
-| `message` | default template | Injection template; placeholders `{usage}` `{percent}` `{tokens}` `{window}`. |
+| `message` | default template | Injection template; placeholders `{usage}` `{percent}` `{tokens}` `{window}` `{warnPercent}` `{warnTokens}`. |
 | `sidebar` | `true` | Show the TUI sidebar section. |
 | `compactModel` | `null` | Model ref `{ providerID, id, variant? }` for manual `compact_context` and idle auto-compaction; `null` disables model switching. |
 | `idleCompactMinutes` | `"auto"` | Minutes from the last request before idle auto-compaction; `"auto"` is 90% of the model `cache.ttl`, else 4 minutes; `0` disables. |
