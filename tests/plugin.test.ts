@@ -942,6 +942,152 @@ describe("subagent threshold behavior", () => {
 	});
 });
 
+describe("window threshold auto-compaction", () => {
+	const WINDOW = 300_000;
+	const CROSSING = { input: WINDOW, output: 0 };
+	const OPTIONS = {
+		windowTokens: WINDOW,
+		warnPercent: 0.77,
+		warnTokens: 10_000_000,
+	};
+
+	test("compacts once at the window after the turn ends, not mid-turn", async () => {
+		const fake = await start({ options: OPTIONS, models: MODELS });
+		await fake.emit(stepEnded("s1", CROSSING));
+		expect(fake.calls().compact).toEqual([]);
+
+		const messages = await fake.request({ sessionID: "s1" });
+		expect(injectedText(messages)).toContain("automatically");
+		expect(fake.calls().compact).toEqual([]);
+		expect(fake.calls().prompt).toEqual([]);
+
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect(fake.calls().compact).toEqual([{ sessionID: "s1" }]);
+		expect(fake.calls().prompt).toEqual([
+			{ sessionID: "s1", text: "continue", delivery: "steer" },
+		]);
+	});
+
+	test("does not start a second compaction for the same crossing", async () => {
+		const fake = await start({ options: OPTIONS, models: MODELS });
+		await fake.emit(stepEnded("s1", CROSSING));
+		await fake.request({ sessionID: "s1" });
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		await fake.emit(stepEnded("s1", { input: 320_000 }));
+		await fake.request({ sessionID: "s1" });
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+
+		expect(fake.calls().compact).toEqual([{ sessionID: "s1" }]);
+		expect(fake.calls().prompt).toHaveLength(1);
+	});
+
+	test("re-arms after a compaction and compacts the next crossing", async () => {
+		const fake = await start({ options: OPTIONS, models: MODELS });
+		await fake.emit(stepEnded("s1", CROSSING));
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect(fake.calls().compact).toHaveLength(1);
+
+		await fake.emit(sessionEvent("session.compaction.ended", "s1"));
+		await fake.emit(stepEnded("s1", { input: 310_000 }));
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect(fake.calls().compact).toHaveLength(2);
+	});
+
+	test("re-arms after the sample drops below the window", async () => {
+		const fake = await start({ options: OPTIONS, models: MODELS });
+		await fake.emit(stepEnded("s1", CROSSING));
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect(fake.calls().compact).toHaveLength(1);
+
+		await fake.emit(stepEnded("s1", { input: 100_000 }));
+		await fake.request({ sessionID: "s1" });
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect(fake.calls().compact).toHaveLength(1);
+
+		await fake.emit(stepEnded("s1", CROSSING));
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect(fake.calls().compact).toHaveLength(2);
+	});
+
+	test("thresholdCompact false disables window compaction and a live toggle re-enables it", async () => {
+		const fake = await start({
+			options: { ...OPTIONS, thresholdCompact: false },
+			models: MODELS,
+		});
+		await fake.emit(stepEnded("s1", CROSSING));
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect(fake.calls().compact).toEqual([]);
+
+		writeSetting("thresholdCompact", true);
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect(fake.calls().compact).toEqual([{ sessionID: "s1" }]);
+	});
+
+	test("subagent window compaction follows compactSubagents, not idleCompactSubagents", async () => {
+		const fake = await start({
+			options: {
+				...OPTIONS,
+				compactSubagents: false,
+				idleCompactSubagents: true,
+			},
+			models: MODELS,
+			parentIDs: { sub: "parent-1" },
+		});
+		await fake.emit(stepEnded("sub", CROSSING));
+		await fake.emit(sessionEvent("session.execution.succeeded", "sub"));
+		expect(fake.calls().compact).toEqual([]);
+
+		writeSetting("compactSubagents", true);
+		await fake.emit(sessionEvent("session.execution.succeeded", "sub"));
+		expect(fake.calls().compact).toEqual([{ sessionID: "sub" }]);
+	});
+
+	test("reuses the compact model override and restores before continuing", async () => {
+		const BIG: ModelRef = { providerID: "acme", id: "big" };
+		const FAST: ModelRef = { providerID: "acme", id: "fast" };
+		const fake = await start({
+			options: { ...OPTIONS, compactModel: FAST },
+			models: MODELS,
+			sessionModel: BIG,
+		});
+		await fake.emit(stepEnded("s1", CROSSING));
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+
+		expect(fake.calls().switchModel).toEqual([
+			{ sessionID: "s1", model: FAST },
+		]);
+		expect(fake.calls().compact).toEqual([{ sessionID: "s1" }]);
+		expect(fake.calls().prompt).toEqual([]);
+
+		await fake.emit(sessionEvent("session.compaction.ended", "s1"));
+		expect(fake.calls().switchModel).toEqual([
+			{ sessionID: "s1", model: FAST },
+			{ sessionID: "s1", model: BIG },
+		]);
+		expect(fake.calls().prompt).toEqual([
+			{ sessionID: "s1", text: "continue", delivery: "steer" },
+		]);
+	});
+
+	test("a parent session override applies to its subagents", async () => {
+		const fake = await start({
+			options: { ...OPTIONS, compactSubagents: false },
+			models: MODELS,
+			parentIDs: { sub: "parent-1" },
+			rpc: true,
+		});
+		await fake.setSessionOverride({
+			sessionID: "parent-1",
+			key: "compactSubagents",
+			value: true,
+		});
+		await fake.emit(stepEnded("sub", CROSSING));
+		await fake.emit(sessionEvent("session.execution.succeeded", "sub"));
+		expect(fake.calls().compact).toEqual([{ sessionID: "sub" }]);
+	});
+});
+
 describe("status RPC", () => {
 	const OPTIONS = {
 		warnPercent: 0.8,

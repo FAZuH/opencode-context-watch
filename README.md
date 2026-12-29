@@ -41,9 +41,10 @@ There is no command to run. When a session's context passes a warning threshold,
 [context-watch] Context is above this session's custom threshold set by the user.
 1. Persist only what your workflow requires: scratch space, memory, or task notes.
 2. Call the compact_context tool to compact and continue.
+If you do not, the plugin compacts this session automatically when the context reaches the window.
 ```
 
-The agent reads the note, saves anything it needs, and calls `compact_context`. OpenCode compacts the session, and the plugin posts `continue` so the agent picks the task back up.
+The agent reads the note, saves anything it needs, and can call `compact_context` early. If it does not, the plugin compacts the session itself once the context reaches the session's window (`windowTokens`, or the model's context window) after the current turn ends. It never compacts mid-turn or mid-tool-call, then posts `continue` so the agent picks the task back up.
 
 If a session ends a turn with at least `idleCompactMinTokens` tokens of context (default 200,000) and then sits idle, the plugin compacts it automatically while its prompt cache is still warm. It does not post `continue` for these. See [Configuration](docs/configuration.md) for the minimum token threshold, wait times, and live-change behavior.
 

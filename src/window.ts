@@ -1,0 +1,187 @@
+/**
+ * Window threshold auto-compaction — compact once a session's context crosses
+ * its effective window, at the end of the current turn.
+ *
+ * Samples only arm/clear the per-session latch; the compaction itself runs on
+ * the execution terminal event, never during a step or tool call.
+ */
+
+import { type PendingOverride, compactWithContinue } from "./compact";
+import type { ContextWatchSettings } from "./settings";
+import type { PluginContext } from "./types";
+
+const PREFIX = "[context-watch]";
+
+interface WindowMember {
+	stopped: boolean;
+	ctx: PluginContext;
+	compacting: Set<string>;
+	pending: Map<string, PendingOverride>;
+	compactAttempting: Set<string>;
+	getTokens: (sessionID: string) => number | undefined;
+	getWindow: (
+		sessionID: string,
+		settings: ContextWatchSettings,
+	) => Promise<number | undefined>;
+	getSettings: (sessionID: string) => Promise<ContextWatchSettings>;
+	isSubagent: (sessionID: string) => Promise<boolean>;
+	triggered: Set<string>;
+	warnedUnsupported: boolean;
+	warnedNoCompact: boolean;
+}
+
+const usableTokens = (tokens: unknown): tokens is number =>
+	typeof tokens === "number" && Number.isFinite(tokens);
+
+function noteSample(
+	member: WindowMember,
+	sessionID: string,
+	tokens: number | undefined,
+	window: number | undefined,
+): void {
+	if (member.stopped || !sessionID) return;
+	if (!usableTokens(tokens) || !usableTokens(window) || !(window > 0)) return;
+	if (tokens < window) member.triggered.delete(sessionID);
+}
+
+async function onExecutionEnded(
+	member: WindowMember,
+	sessionID: string,
+): Promise<boolean> {
+	if (member.stopped || !sessionID) return false;
+	const settings = await member.getSettings(sessionID);
+	const tokens = member.getTokens(sessionID);
+	const window = await member.getWindow(sessionID, settings);
+	if (member.stopped) return false;
+	if (!usableTokens(tokens) || !usableTokens(window) || !(window > 0)) {
+		return false;
+	}
+	if (tokens < window) {
+		member.triggered.delete(sessionID);
+		return false;
+	}
+	if (!settings.thresholdCompact) return false;
+	if (member.triggered.has(sessionID)) return false;
+	if (
+		member.compacting.has(sessionID) ||
+		member.pending.has(sessionID) ||
+		member.compactAttempting.has(sessionID)
+	) {
+		return false;
+	}
+	if (!settings.compactSubagents) {
+		let subagent = false;
+		try {
+			subagent = await member.isSubagent(sessionID);
+		} catch {
+			subagent = false;
+		}
+		if (member.stopped) return false;
+		if (subagent) return false;
+	}
+	if (
+		member.compacting.has(sessionID) ||
+		member.pending.has(sessionID) ||
+		member.compactAttempting.has(sessionID)
+	) {
+		return false;
+	}
+	if (
+		typeof member.ctx.session.compact !== "function" ||
+		typeof member.ctx.session.prompt !== "function"
+	) {
+		if (!member.warnedNoCompact) {
+			member.warnedNoCompact = true;
+			console.error(
+				`${PREFIX} threshold compaction skipped: host has no session.compact/session.prompt`,
+			);
+		}
+		return false;
+	}
+	member.triggered.add(sessionID);
+	const outcome = await compactWithContinue(
+		member.ctx.session,
+		sessionID,
+		settings.compactModel,
+		member.pending,
+		member.compactAttempting,
+		() => {
+			if (!member.warnedUnsupported) {
+				member.warnedUnsupported = true;
+				console.error(
+					`${PREFIX} compact model override skipped: host lacks session.switchModel/session.get; using default compaction.`,
+				);
+			}
+		},
+	);
+	if (!outcome.ok && !member.stopped) {
+		console.error(
+			`${PREFIX} threshold compaction failed for ${sessionID}: ${outcome.content}`,
+		);
+	}
+	return true;
+}
+
+export interface WindowAutoCompactOptions {
+	ctx: PluginContext;
+	compacting: Set<string>;
+	pending: Map<string, PendingOverride>;
+	compactAttempting: Set<string>;
+	getTokens: (sessionID: string) => number | undefined;
+	getWindow: (
+		sessionID: string,
+		settings: ContextWatchSettings,
+	) => Promise<number | undefined>;
+	getSettings: (sessionID: string) => Promise<ContextWatchSettings>;
+	isSubagent: (sessionID: string) => Promise<boolean>;
+}
+
+export interface WindowAutoCompact {
+	/** Clear the latch when a sample drops below the effective window. */
+	noteSample(
+		sessionID: string,
+		tokens: number | undefined,
+		window: number | undefined,
+	): void;
+	hasTriggered(sessionID: string): boolean;
+	/** Compact once at a turn end when usage is at or above the window. */
+	onExecutionEnded(sessionID: string): Promise<boolean>;
+	onCompactionEnded(sessionID: string): void;
+	onDeleted(sessionID: string): void;
+	cleanup(): void;
+}
+
+export function startWindowAutoCompact(
+	options: WindowAutoCompactOptions,
+): WindowAutoCompact {
+	const member: WindowMember = {
+		stopped: false,
+		ctx: options.ctx,
+		compacting: options.compacting,
+		pending: options.pending,
+		compactAttempting: options.compactAttempting,
+		getTokens: options.getTokens,
+		getWindow: options.getWindow,
+		getSettings: options.getSettings,
+		isSubagent: options.isSubagent,
+		triggered: new Set(),
+		warnedUnsupported: false,
+		warnedNoCompact: false,
+	};
+	return {
+		noteSample: (sessionID, tokens, window) =>
+			noteSample(member, sessionID, tokens, window),
+		hasTriggered: (sessionID) => member.triggered.has(sessionID),
+		onExecutionEnded: (sessionID) => onExecutionEnded(member, sessionID),
+		onCompactionEnded: (sessionID) => {
+			if (!member.stopped) member.triggered.delete(sessionID);
+		},
+		onDeleted: (sessionID) => {
+			if (!member.stopped) member.triggered.delete(sessionID);
+		},
+		cleanup: () => {
+			member.stopped = true;
+			member.triggered.clear();
+		},
+	};
+}
