@@ -159,6 +159,7 @@ export function readSettings(optionsRaw: unknown): ContextWatchSettings {
 			base.idleCompactSubagents,
 		),
 		compactSubagents: pick("compactSubagents", base.compactSubagents),
+		thresholdCompact: pick("thresholdCompact", base.thresholdCompact),
 	};
 }
 
@@ -241,6 +242,15 @@ export function validateSetting(
 				};
 			}
 			return { ok: true, key: "compactSubagents", value };
+		}
+		case "thresholdCompact": {
+			if (typeof value !== "boolean") {
+				return {
+					ok: false,
+					error: "thresholdCompact must be a boolean",
+				};
+			}
+			return { ok: true, key: "thresholdCompact", value };
 		}
 		case "idleCompactByModel": {
 			const parsed = parseIdleCompactByModel(value);

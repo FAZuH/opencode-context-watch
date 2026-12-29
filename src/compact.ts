@@ -44,6 +44,7 @@ export interface PendingOverride {
 export interface CompactToolOptions {
 	getSettings?: () => Pick<ContextWatchSettings, "compactModel"> & {
 		compactSubagents?: boolean;
+		thresholdCompact?: boolean;
 	};
 	pending?: Map<string, PendingOverride>;
 	attempting?: Set<string>;
@@ -208,6 +209,7 @@ export function compactContextTool(
 		(() => ({
 			compactModel: null as CompactModel,
 			compactSubagents: false,
+			thresholdCompact: true,
 		}));
 	const pending = options.pending ?? new Map<string, PendingOverride>();
 	const attempting = options.attempting ?? new Set<string>();
@@ -227,6 +229,11 @@ export function compactContextTool(
 				return result("compact_context has no calling session.");
 			}
 			const settings = getSettings();
+			if (settings.thresholdCompact === false) {
+				return result(
+					"compact_context is disabled because threshold compaction is off.",
+				);
+			}
 			let subagent = false;
 			if (typeof options.isSubagent === "function") {
 				try {

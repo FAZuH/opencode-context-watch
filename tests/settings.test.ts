@@ -316,6 +316,28 @@ describe("readSettings", () => {
 		}
 	});
 
+	test("thresholdCompact layers stored values over options over defaults", () => {
+		expect(readSettings(undefined).thresholdCompact).toBe(true);
+		expect(readSettings({ thresholdCompact: false }).thresholdCompact).toBe(
+			false,
+		);
+		writeRaw(JSON.stringify({ thresholdCompact: false }));
+		expect(readSettings({ thresholdCompact: true }).thresholdCompact).toBe(
+			false,
+		);
+		writeRaw(JSON.stringify({ thresholdCompact: "yes" }));
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			expect(readSettings({ thresholdCompact: false }).thresholdCompact).toBe(
+				false,
+			);
+			const messages = error.mock.calls.map((call) => String(call[0]));
+			expect(messages.some((m) => m.includes("thresholdCompact"))).toBe(true);
+		} finally {
+			error.mockRestore();
+		}
+	});
+
 	test("settingsFile follows the override, XDG_STATE_HOME, then home", () => {
 		expect(settingsFile()).toBe(join(stateDir as string, "settings.json"));
 
@@ -371,6 +393,16 @@ describe("validateSetting", () => {
 		expect(validateSetting("compactSubagents", true)).toEqual({
 			ok: true,
 			key: "compactSubagents",
+			value: true,
+		});
+		expect(validateSetting("thresholdCompact", false)).toEqual({
+			ok: true,
+			key: "thresholdCompact",
+			value: false,
+		});
+		expect(validateSetting("thresholdCompact", true)).toEqual({
+			ok: true,
+			key: "thresholdCompact",
 			value: true,
 		});
 		expect(validateSetting("message", "hello")).toEqual({
@@ -459,6 +491,10 @@ describe("validateSetting", () => {
 			expect(validateSetting("compactSubagents", value)).toEqual({
 				ok: false,
 				error: "compactSubagents must be a boolean",
+			});
+			expect(validateSetting("thresholdCompact", value)).toEqual({
+				ok: false,
+				error: "thresholdCompact must be a boolean",
 			});
 		}
 		expect(validateSetting("message", "  ")).toEqual({
@@ -734,6 +770,17 @@ describe("setSetting", () => {
 			idleCompactSubagents: true,
 			compactSubagents: true,
 		});
+	});
+
+	test("writes thresholdCompact and reads it back after reopening", () => {
+		expect(readSettings(undefined).thresholdCompact).toBe(true);
+		expect(setSetting("thresholdCompact", false)).toEqual({ ok: true });
+		expect(readFileSync(settingsFile(), "utf8")).toContain(
+			'"thresholdCompact": false',
+		);
+		expect(readSettings(undefined).thresholdCompact).toBe(false);
+		expect(setSetting("thresholdCompact", true)).toEqual({ ok: true });
+		expect(readSettings(undefined).thresholdCompact).toBe(true);
 	});
 
 	test("returns an error and writes nothing for invalid keys or values", () => {

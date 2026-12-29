@@ -32,6 +32,7 @@ const SETTINGS_SCHEMA = {
 		},
 		idleCompactSubagents: { type: "boolean" },
 		compactSubagents: { type: "boolean" },
+		thresholdCompact: { type: "boolean" },
 	},
 	required: [
 		"sidebar",
@@ -48,6 +49,7 @@ const SETTINGS_SCHEMA = {
 		"idleCompactByModel",
 		"idleCompactSubagents",
 		"compactSubagents",
+		"thresholdCompact",
 	],
 	additionalProperties: false,
 } as const;

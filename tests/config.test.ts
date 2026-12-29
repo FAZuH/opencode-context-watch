@@ -28,6 +28,7 @@ describe("resolveOptions", () => {
 			},
 			idleCompactSubagents: true,
 			compactSubagents: true,
+			thresholdCompact: false,
 		});
 		expect(problems).toEqual([]);
 		expect(options).toEqual({
@@ -44,6 +45,7 @@ describe("resolveOptions", () => {
 			idleCompactByModel: { "acme/fast": 1, "acme/team/tiny": 0 },
 			idleCompactSubagents: true,
 			compactSubagents: true,
+			thresholdCompact: false,
 		});
 	});
 
@@ -307,6 +309,20 @@ describe("resolveOptions", () => {
 			expect(resolved.options.compactSubagents).toBe(false);
 			expect(resolved.options.warnTokens).toBe(42);
 			expect(resolved.problems.map((p) => p.key)).toEqual(["compactSubagents"]);
+		}
+	});
+
+	test("thresholdCompact defaults to true and rejects non-booleans", () => {
+		expect(DEFAULTS.thresholdCompact).toBe(true);
+		expect(resolveOptions(undefined).options.thresholdCompact).toBe(true);
+		expect(
+			resolveOptions({ thresholdCompact: false }).options.thresholdCompact,
+		).toBe(false);
+		for (const thresholdCompact of ["true", 0, null, {}, [false]]) {
+			const resolved = resolveOptions({ thresholdCompact, warnTokens: 42 });
+			expect(resolved.options.thresholdCompact).toBe(true);
+			expect(resolved.options.warnTokens).toBe(42);
+			expect(resolved.problems.map((p) => p.key)).toEqual(["thresholdCompact"]);
 		}
 	});
 

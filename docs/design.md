@@ -131,6 +131,12 @@ line is only visible in a real service log.
 - **Tokens band** — `usage >= warnTokens`. Absolute, window-independent.
   `warnTokens: null` disables it explicitly.
 
+`thresholdCompact: false` turns threshold compaction off: the context hook skips
+assessment and injection, status reports both bands as `null` with `over: false`,
+and `compact_context` returns a disabled result before touching the session.
+`warnPercent` and `warnTokens` keep their values for when it is turned back on.
+Idle compaction is controlled separately.
+
 ## Rearm band and the transient injection
 
 `lastWarned` maps `sessionID → { pct, tokens }` to the value each band last
@@ -325,13 +331,13 @@ the warning path must work on a host with no RPC.
 `warnPercent`, `warnTokens`, `windowTokens`, `rearmPercent`, `rearmTokens`,
 `verbose`, `message`, `compactModel`, `idleCompactMinutes`,
 `idleCompactMinTokens`, `idleCompactByModel`, `idleCompactSubagents`,
-`compactSubagents`).
+`compactSubagents`, `thresholdCompact`).
 `setSetting({ key, value })` validates
 one key, writes it atomically to the settings file, returns `{ ok, error? }`,
 and on success emits `settingsChanged` with `{ settings }` before returning.
 The settings schema and `settingsChanged` payload include `compactModel`,
 `idleCompactMinutes`, `idleCompactMinTokens`, `idleCompactByModel`,
-`idleCompactSubagents`, and `compactSubagents`; invalid keys and values return
+`idleCompactSubagents`, `compactSubagents`, and `thresholdCompact`; invalid keys and values return
 an error without writing. `compactModel` is
 carried as an object or `null`, and the UI lists enabled models from the host's
 own `Models.List()` / `GET /api/model`; the plugin adds no model-list RPC.
@@ -436,6 +442,7 @@ stable error without writing for an invalid key or value.
 | `idleCompactByModel` | `{}` | Map `"providerID/id"` to minutes overriding the default; `0` disables that model. Keys are trimmed and split on the first `/`. |
 | `idleCompactSubagents` | `false` | Allow idle auto-compaction of subagent sessions (`parentID` non-empty). |
 | `compactSubagents` | `false` | Allow threshold warnings and `compact_context` for subagent sessions; separate from idle auto-compaction. Host auto-compaction is outside plugin control. |
+| `thresholdCompact` | `true` | Allow threshold warnings and `compact_context`; `false` ignores `warnPercent` and `warnTokens` for warnings/status and disables the tool. Idle compaction is separate. |
 
 A rejected value is written to the OpenCode service log with `console.error`
 as `[context-watch] <key>: <message>`; unknown option keys and a non-object

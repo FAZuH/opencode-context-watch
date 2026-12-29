@@ -30,11 +30,13 @@ describe("RPC contract", () => {
 		});
 		expect(output.properties.idleCompactSubagents).toEqual({ type: "boolean" });
 		expect(output.properties.compactSubagents).toEqual({ type: "boolean" });
+		expect(output.properties.thresholdCompact).toEqual({ type: "boolean" });
 		expect(output.required).toContain("idleCompactMinutes");
 		expect(output.required).toContain("idleCompactMinTokens");
 		expect(output.required).toContain("idleCompactByModel");
 		expect(output.required).toContain("idleCompactSubagents");
 		expect(output.required).toContain("compactSubagents");
+		expect(output.required).toContain("thresholdCompact");
 	});
 
 	test("settingsChanged carries the full settings schema", () => {
@@ -57,6 +59,9 @@ describe("RPC contract", () => {
 			type: "boolean",
 		});
 		expect(schema.properties.settings.properties.compactSubagents).toEqual({
+			type: "boolean",
+		});
+		expect(schema.properties.settings.properties.thresholdCompact).toEqual({
 			type: "boolean",
 		});
 	});
