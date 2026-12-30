@@ -139,7 +139,8 @@ or busy with no idle is busy; `idle > busy` is idle; boolean compatibility is
 kept); `archived` true or a nonzero timestamp skips.
 
 Idle auto-compaction calls `ctx.session.compact({ sessionID })` only. It never
-calls `session.prompt`, so it never posts a `continue` message. The tracked
+calls `session.synthetic` or `session.prompt`, so it never posts a `continue`
+message. The tracked
 context is cleared before admission. When `compactModel` is set and differs
 from the session model, it switches with `session.switchModel` before
 admission and stores a pending override with `continue: false`; the existing

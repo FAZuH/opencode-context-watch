@@ -4,8 +4,9 @@
 
 Accepted. Updates the continuation mechanism in
 [ADR-006](ADR-006-compact-continue-prompt.md),
-[ADR-007](ADR-007-compact-model-override.md), and
-[ADR-009](ADR-009-compact-subagents.md).
+[ADR-007](ADR-007-compact-model-override.md),
+[ADR-009](ADR-009-compact-subagents.md), and
+[ADR-011](ADR-011-window-auto-compact.md).
 
 ## Date
 
@@ -48,5 +49,7 @@ visible, and the idle hook does not fire after compaction.
 - The synthetic message is durable in session history/API/export even though
   hidden in Rune; other clients may render it differently.
 - Older hosts keep the visible prompt fallback.
-- Tests and the `control-context-watch` compact scenario assert a synthetic
-  `continue` message and no visible user `continue`.
+- Tests and the `control-context-watch` compact, window-compaction, and
+  compact-model scenarios assert a hidden synthetic `continue` message, no
+  visible user `continue`, and that the model receives `continue` as a user
+  turn.

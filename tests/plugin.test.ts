@@ -92,6 +92,7 @@ interface Fix {
 	promptFails?: unknown;
 	syntheticFails?: unknown;
 	noSynthetic?: boolean;
+	noPrompt?: boolean;
 }
 
 interface StatusResult {
@@ -261,11 +262,15 @@ function fakeContext(fix: Fix = {}) {
 							if (fix.syntheticFails !== undefined) throw fix.syntheticFails;
 						},
 					}),
-			prompt: async (input) => {
-				calls.prompt.push(input);
-				calls.order.push("prompt");
-				if (fix.promptFails !== undefined) throw fix.promptFails;
-			},
+			...(fix.noPrompt
+				? {}
+				: {
+						prompt: async (input) => {
+							calls.prompt.push(input);
+							calls.order.push("prompt");
+							if (fix.promptFails !== undefined) throw fix.promptFails;
+						},
+					}),
 		},
 		...(fix.tool
 			? {
@@ -1121,6 +1126,51 @@ describe("window threshold auto-compaction", () => {
 		await fake.emit(stepEnded("s1", CROSSING));
 		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
 		expect(fake.calls().compact).toHaveLength(2);
+	});
+
+	test("window compaction falls back to a steer prompt when synthetic is missing", async () => {
+		const fake = await start({
+			options: OPTIONS,
+			models: MODELS,
+			noSynthetic: true,
+		});
+		await fake.emit(stepEnded("s1", CROSSING));
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+
+		expect(fake.calls().compact).toEqual([{ sessionID: "s1" }]);
+		expect(fake.calls().synthetic).toEqual([]);
+		expect(fake.calls().prompt).toEqual([
+			{ sessionID: "s1", text: "continue", delivery: "steer" },
+		]);
+		expect(fake.calls().order).toEqual(["compact", "prompt"]);
+	});
+
+	test("window compaction skips once and logs when the host has no continuation", async () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const fake = await start({
+				options: OPTIONS,
+				models: MODELS,
+				noSynthetic: true,
+				noPrompt: true,
+			});
+			await fake.emit(stepEnded("s1", CROSSING));
+			await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+			await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+
+			expect(fake.calls().compact).toEqual([]);
+			expect(fake.calls().synthetic).toEqual([]);
+			expect(fake.calls().prompt).toEqual([]);
+			expect(error).toHaveBeenCalledTimes(1);
+			expect(String(error.mock.calls[0]?.[0])).toContain(
+				"threshold compaction skipped",
+			);
+			expect(String(error.mock.calls[0]?.[0])).toContain(
+				"no session.synthetic/session.prompt",
+			);
+		} finally {
+			error.mockRestore();
+		}
 	});
 
 	test("thresholdCompact false disables window compaction and a live toggle re-enables it", async () => {
