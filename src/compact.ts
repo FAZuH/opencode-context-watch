@@ -32,7 +32,7 @@ const promptErrorResult = (err: unknown): ToolResult =>
 	result(
 		errorTag(err) === "PromptConflictError"
 			? "Prompt already pending; retry."
-			: "Continuation prompt failed.",
+			: "Continuation failed.",
 	);
 
 export interface PendingOverride {
@@ -64,11 +64,15 @@ export interface CompactionOutcome {
 	content: string;
 }
 
+/** OpenCode reports the default variant as `"default"`; treat it as unset. */
+const normalizedVariant = (variant: string | undefined): string | undefined =>
+	variant === "default" ? undefined : variant;
+
 export function sameModelRef(a: ModelRef, b: ModelRef): boolean {
 	return (
 		a.providerID === b.providerID &&
 		a.id === b.id &&
-		(a.variant ?? undefined) === (b.variant ?? undefined)
+		normalizedVariant(a.variant) === normalizedVariant(b.variant)
 	);
 }
 
@@ -85,7 +89,7 @@ export function modelRefFromInfo(
 	}
 	const variant =
 		typeof model.variant === "string" && model.variant.length > 0
-			? model.variant
+			? normalizedVariant(model.variant)
 			: undefined;
 	return {
 		providerID: model.providerID,
@@ -156,6 +160,38 @@ export async function restoreIfStillCompact(
 	return restoreModel(session, sessionID, pending.original, label);
 }
 
+function canContinue(session: SessionCommands): boolean {
+	return (
+		typeof session.synthetic === "function" ||
+		typeof session.prompt === "function"
+	);
+}
+
+/**
+ * Resume the session with `continue`. OpenCode 2.7.0's `synthetic` stores a
+ * hidden message that the model reads as a user turn; older hosts fall back to
+ * the visible `prompt`. No description or notice metadata is passed.
+ */
+async function postContinue(
+	session: SessionCommands,
+	sessionID: string,
+): Promise<void> {
+	if (typeof session.synthetic === "function") {
+		await session.synthetic({
+			sessionID,
+			text: "continue",
+			resume: true,
+			delivery: "steer",
+		});
+		return;
+	}
+	await session.prompt?.({
+		sessionID,
+		text: "continue",
+		delivery: "steer",
+	});
+}
+
 export async function handleCompactionEnded(
 	session: SessionCommands,
 	sessionID: string,
@@ -167,23 +203,16 @@ export async function handleCompactionEnded(
 	const safe = await restoreIfStillCompact(session, sessionID, pending);
 	if (!safe) return;
 	if (pending.continue === false) return;
-	if (typeof session.prompt !== "function") {
+	if (!canContinue(session)) {
 		console.error(
-			`${PREFIX} continuation prompt failed for ${sessionID}: host has no session.prompt`,
+			`${PREFIX} continuation failed for ${sessionID}: host has no session.synthetic or session.prompt`,
 		);
 		return;
 	}
 	try {
-		await session.prompt({
-			sessionID,
-			text: "continue",
-			delivery: "steer",
-		});
+		await postContinue(session, sessionID);
 	} catch (err) {
-		console.error(
-			`${PREFIX} continuation prompt failed for ${sessionID}:`,
-			err,
-		);
+		console.error(`${PREFIX} continuation failed for ${sessionID}:`, err);
 	}
 }
 
@@ -214,7 +243,7 @@ export async function restorePendingOnCleanup(
 }
 
 /**
- * Admit a compaction and queue the `continue` steer prompt, applying the
+ * Admit a compaction and queue the `continue` steer continuation, applying the
  * compact-model override when configured. Shared by `compact_context` and the
  * window threshold auto-compaction.
  */
@@ -233,11 +262,7 @@ export async function compactWithContinue(
 			return { ok: false, content: compactErrorResult(err).content ?? "" };
 		}
 		try {
-			await session.prompt?.({
-				sessionID,
-				text: "continue",
-				delivery: "steer",
-			});
+			await postContinue(session, sessionID);
 		} catch (err) {
 			return { ok: false, content: promptErrorResult(err).content ?? "" };
 		}
@@ -338,7 +363,7 @@ export function compactContextTool(
 	return {
 		name: "compact_context",
 		description:
-			"Compact the current session and post a single continue prompt after the summary.",
+			"Compact the current session and post a single continue after the summary.",
 		input: {
 			type: "object",
 			properties: {},
@@ -365,10 +390,7 @@ export function compactContextTool(
 			if (subagent && settings.compactSubagents !== true) {
 				return result("compact_context is disabled for subagent sessions.");
 			}
-			if (
-				typeof session.compact !== "function" ||
-				typeof session.prompt !== "function"
-			) {
+			if (typeof session.compact !== "function" || !canContinue(session)) {
 				return result(
 					"This OpenCode host does not support session compaction.",
 				);

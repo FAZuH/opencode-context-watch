@@ -3,7 +3,9 @@
 ## Status
 
 Accepted. Extends [ADR-005](ADR-005-self-compact-tool.md) and
-[ADR-006](ADR-006-compact-continue-prompt.md).
+[ADR-006](ADR-006-compact-continue-prompt.md). Updated by
+[ADR-012](ADR-012-synthetic-continue.md): the continuation is a hidden synthetic
+`continue`, with the visible prompt as fallback on older hosts.
 
 ## Date
 
@@ -12,7 +14,7 @@ Accepted. Extends [ADR-005](ADR-005-self-compact-tool.md) and
 ## Context
 
 Manual `compact_context` admits a compaction with `session.compact` and then
-posts a `continue` steer prompt on the session's current model. Some sessions
+posts a `continue` steer continuation on the session's current model. Some sessions
 benefit from summarizing with a different enabled model without changing the
 session's normal model.
 
@@ -61,10 +63,11 @@ exactly and makes no model-switch calls. When set:
    the session and return without restoring or posting the continuation.
 6. On `session.compaction.ended`, clear the pending override, restore the
    original model when the session is still on the compact model (or its model
-   cannot be checked), then post the `continue` steer prompt. If the user
-   switched the model in the meantime, skip the restore and continue on that
-   model. A restore failure is logged and skips the continuation; a prompt
-   failure is logged.
+   cannot be checked), then post the `continue` steer continuation (hidden
+   synthetic, or prompt fallback per ADR-012). If the user switched the model
+   in the meantime, skip the restore and continue on that model. A restore
+   failure is logged and skips the continuation; a continuation failure is
+   logged.
 7. On `session.compaction.failed`, clear the pending override and restore the
    original model under the same check; never post the continuation.
 8. On `session.deleted`, clear the pending override without restoring. On plugin
@@ -101,8 +104,8 @@ must be read before switching and kept per session.
 - A successful manual compaction restores the original model before continuing,
   including on admission conflicts and failed compactions.
 - `session.compaction.ended` continuation now waits for restore; an ended
-  compaction on a session with a pending override does not post the prompt if
-  restore fails.
+  compaction on a session with a pending override does not post the continuation
+  if restore fails.
 - The setting RPC carries the structured ref; no upstream model-list RPC is
   added. The Rune settings page lists enabled models from its own `Models.List()`.
 - Host auto-compaction is unchanged and remains documented as a limitation.

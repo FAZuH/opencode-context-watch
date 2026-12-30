@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted.
+Accepted. Updated by [ADR-012](ADR-012-synthetic-continue.md): the continuation
+is a hidden synthetic `continue`, with the visible prompt as fallback on older
+hosts.
 
 ## Date
 
@@ -16,8 +18,8 @@ bounded task and are not resumed directly after a summary, so warning them and
 letting them compact the parent's context is usually wasted spend. The plugin
 does not trigger host OpenCode threshold auto-compaction; its normal threshold
 path is the `context` hook warning injection plus the globally registered
-`compact_context` tool (`session.compact` then a `continue` steer
-`session.prompt`).
+`compact_context` tool (`session.compact` then a `continue` steer continuation:
+hidden synthetic, or `session.prompt` fallback per ADR-012).
 
 OpenCode's `Session.Info` has optional `parentID`. The `context` hook event
 carries an `agent` name, which is not proof of a subagent; `session.get({
@@ -63,7 +65,7 @@ resolves to root/unknown so root sessions keep warning and compacting.
 - `compact_context` tool: when the calling session is a subagent and effective
   `compactSubagents` is `false`, return a short failure
   `compact_context is disabled for subagent sessions.` before calling
-  `session.compact` or `session.prompt`. With `true`, the subagent follows
+  `session.compact` or a continuation. With `true`, the subagent follows
   the same compact + continue flow (including the `compactModel` override,
   pending override, and conflict handling) as a root session.
 - The setting is read fresh on each hook call and tool execution, so a live

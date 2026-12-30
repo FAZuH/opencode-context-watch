@@ -98,12 +98,13 @@ async function onExecutionEnded(
 	}
 	if (
 		typeof member.ctx.session.compact !== "function" ||
-		typeof member.ctx.session.prompt !== "function"
+		(typeof member.ctx.session.synthetic !== "function" &&
+			typeof member.ctx.session.prompt !== "function")
 	) {
 		if (!member.warnedNoCompact) {
 			member.warnedNoCompact = true;
 			console.error(
-				`${PREFIX} threshold compaction skipped: host has no session.compact/session.prompt`,
+				`${PREFIX} threshold compaction skipped: host has no session.compact and no session.synthetic/session.prompt`,
 			);
 		}
 		return false;

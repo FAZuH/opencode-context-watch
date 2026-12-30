@@ -3,7 +3,9 @@
 ## Status
 
 Accepted. Supersedes the `message` input and model-supplied continuation text
-in [ADR-005](ADR-005-self-compact-tool.md).
+in [ADR-005](ADR-005-self-compact-tool.md). The continuation mechanism is updated
+by [ADR-012](ADR-012-synthetic-continue.md): a hidden synthetic `continue`,
+with the visible `prompt` as fallback on older hosts.
 
 ## Date
 

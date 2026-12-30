@@ -38,7 +38,7 @@ Either warning check can turn the warning on. Turn one off with `null`. If the m
 
 The warning stays at `warnPercent`/`warnTokens` so the agent can wrap up early. Separately, when a session's context reaches its effective window (`windowTokens` when set, otherwise the model's context window), the plugin compacts the session itself instead of waiting for the agent to call `compact_context`.
 
-The crossing is observed from the step and request samples, but the compaction runs only at the end of the current turn (`session.execution.succeeded`, `.failed`, or `.interrupted`). It never runs mid-turn or mid-tool-call. It reuses the `compact_context` path: `session.compact`, then the `continue` steer prompt, including the `compactModel` switch and restore lifecycle.
+The crossing is observed from the step and request samples, but the compaction runs only at the end of the current turn (`session.execution.succeeded`, `.failed`, or `.interrupted`). It never runs mid-turn or mid-tool-call. It reuses the `compact_context` path: `session.compact`, then the hidden synthetic `continue` steer (with a visible `prompt` fallback on older hosts), including the `compactModel` switch and restore lifecycle.
 
 It compacts once per crossing and does not start a second compaction while one is compacting, pending, or in flight. The latch re-arms after a compaction ends or fails, or when the session's sample drops below the window. It is gated by `thresholdCompact`; for subagent sessions it also follows `compactSubagents` (separately from `idleCompactSubagents`, which gates idle auto-compaction). Per-session overrides on the owner session apply to the session and its subagents as usual, read fresh at the turn end.
 

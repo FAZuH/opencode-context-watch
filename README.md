@@ -44,9 +44,9 @@ Limits set for this session: warning at 77% of the 100,000-token window or 150,0
 2. Call the compact_context tool to compact now and continue. If you do not, the plugin compacts this session itself after the current turn ends, at the window.
 ```
 
-The agent reads the note, saves anything it needs, and can call `compact_context` early. If it does not, the plugin compacts the session itself once the context reaches the session's window (`windowTokens`, or the model's context window) after the current turn ends. It never compacts mid-turn or mid-tool-call, then posts `continue` so the agent picks the task back up.
+The agent reads the note, saves anything it needs, and can call `compact_context` early. If it does not, the plugin compacts the session itself once the context reaches the session's window (`windowTokens`, or the model's context window) after the current turn ends. It never compacts mid-turn or mid-tool-call, then resumes the session with a synthetic `continue` message: the model reads it as a user turn, while Rune renders nothing so no user bubble appears. On hosts without `session.synthetic` it falls back to a visible `continue` prompt.
 
-If a session ends a turn with at least `idleCompactMinTokens` tokens of context (default 200,000) and then sits idle, the plugin compacts it automatically while its prompt cache is still warm. It does not post `continue` for these. See [Configuration](docs/configuration.md) for the minimum token threshold, wait times, and live-change behavior.
+If a session ends a turn with at least `idleCompactMinTokens` tokens of context (default 200,000) and then sits idle, the plugin compacts it automatically while its prompt cache is still warm. It does not post `continue` or any continuation for these. See [Configuration](docs/configuration.md) for the minimum token threshold, wait times, and live-change behavior.
 
 In the TUI, open the **Context Watch** sidebar section to see how full the context is and when a compaction is due. `/context-watch` shows or hides it.
 

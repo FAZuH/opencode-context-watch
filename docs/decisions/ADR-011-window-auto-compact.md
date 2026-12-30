@@ -4,7 +4,8 @@
 
 Accepted. Extends [ADR-006](ADR-006-compact-continue-prompt.md),
 [ADR-007](ADR-007-compact-model-override.md), and
-[ADR-009](ADR-009-compact-subagents.md).
+[ADR-009](ADR-009-compact-subagents.md). The continuation is a hidden synthetic
+`continue` per [ADR-012](ADR-012-synthetic-continue.md).
 
 ## Date
 

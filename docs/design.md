@@ -13,7 +13,8 @@ The base context rows were probed on OpenCode 2.0.16 (2026-09-25). The tool
 rows were probed on 2.3.0 (2026-11-20; see
 [the API findings](research/2026-11-20-compact-tool-api.md)); the model-switch
 and session-model rows come from the 2.3.0 promise API; the
-`experimental.step` hook row was live-probed on 2.6.7 (2026-12-29).
+`experimental.step` hook row was live-probed on 2.6.7 (2026-12-29); the
+`session.synthetic` row was live-probed on 2.7.0 (2026-12-30).
 
 | Member | Shape | Used for |
 |--------|-------|----------|
@@ -34,7 +35,8 @@ and session-model rows come from the 2.3.0 promise API; the
 | `await ctx.session.compact({ sessionID })` | admits a compaction and wakes the runner; rejects with `CompactionConflictError` | start the compaction |
 | `await ctx.session.switchModel({ sessionID, model })` | `model: { providerID, id, variant? }`; applies from the next model call | switch to the compact model and restore the original |
 | `ctx.session.get({ sessionID })` | resolves the session record (wrapped as `{ data }` by the service client); its `model` is `{ id, providerID, variant }` (`id` may contain slashes, `variant` optional), optional `parentID` is a non-empty string for subagent sessions, `tokens` is cumulative, and `time` carries numeric epoch-ms `idle`/`busy` (busy > idle means busy; idle > busy means idle; a newly busy session has `busy` and no `idle`; boolean compatibility is kept) and `archived` | original model, window/status fallback, subagent detection, idle fire-time checks |
-| `await ctx.session.prompt({ sessionID, text, delivery: "steer" })` | admits a user message; rejects with `PromptConflictError` | post `continue` after manual `compact_context` summary only |
+| `await ctx.session.synthetic({ sessionID, text, resume: true, delivery: "steer" })` | live-probed on 2.7.0 (2026-12-30); stores a `type: "synthetic"` message that the model reads as a user turn and starts the agent unless `resume` is false; omitting `description` and `metadata` keeps it hidden in Rune (no transcript line or user bubble) | post the hidden `continue` after compaction |
+| `await ctx.session.prompt({ sessionID, text, delivery: "steer" })` | admits a visible user message; rejects with `PromptConflictError` | fallback `continue` on hosts without `session.synthetic` |
 
 A live read-only probe of `GET /api/session` on 2026-12-18 confirmed the
 session list envelope, epoch-ms `time.idle`/`time.busy` values (with no `busy`
@@ -182,10 +184,15 @@ auto-compaction and window threshold auto-compaction are the automatic ones. The
 tool takes no input; it reads `sessionID` from the tool context, reads the
 effective settings fresh at execution time, admits the compaction with
 `ctx.session.compact`, then posts `continue` with
-`ctx.session.prompt({ delivery: "steer" })`. Both calls are admit-and-wake and
-return before the work finishes. The inbox runs the compaction first and keeps
-the steer text verbatim after the checkpoint. Conflicts and other failures
-return a short `{ content }` result instead of throwing into the session loop.
+`ctx.session.synthetic({ text: "continue", resume: true, delivery: "steer" })`.
+The synthetic message has no `description` or notice metadata, so the model
+reads it as a user turn while Rune renders nothing. Hosts without
+`session.synthetic` fall back to
+`ctx.session.prompt({ text: "continue", delivery: "steer" })`, which is visible.
+Both calls are admit-and-wake and return before the work finishes. The inbox
+runs the compaction first and keeps the steer text verbatim after the
+checkpoint. Conflicts and other failures return a short `{ content }` result
+instead of throwing into the session loop.
 
 ### Window threshold auto-compaction
 
@@ -199,15 +206,16 @@ The compaction runs from the execution terminal event
 and its tool calls have ended.
 
 It reuses `compactWithContinue` from `src/compact.ts`: `session.compact`, the
-`continue` steer prompt, and the `compactModel` switch/pending-override/restore
-lifecycle, including the `continue` queued on `session.compaction.ended`. It
+hidden `continue` steer continuation, and the `compactModel`
+switch/pending-override/restore lifecycle, including the `continue` queued on
+`session.compaction.ended`. It
 does not start while the session is compacting, holding a pending override, or
 already attempting a compaction. One per-session latch allows one compaction
 per crossing; it is a process-wide claim shared by every loaded plugin instance
 (keyed by session ID and the plugin settings file), because each location's
 instance receives the same execution-end event. The same claim guards the
 `continue` enqueue, and `compactWithContinue` also holds a short process-wide
-admission claim across `compact` + `prompt` so concurrent callers cannot both
+admission claim across `compact` + continuation so concurrent callers cannot both
 admit. The crossing claim re-arms on `session.compaction.ended`,
 `session.compaction.failed`, when a sample drops below the window, or on session
 deletion. A failed admission keeps the latch until one of those clears it, so a
@@ -240,7 +248,7 @@ including window threshold auto-compaction, separately from
   threshold auto-compaction skips the subagent at turn end, and
   `compact_context` returns
   `compact_context is disabled for subagent sessions.` before calling
-  `session.compact` or `session.prompt`.
+  `session.compact` or the continuation.
 - With `true`, subagent sessions warn and compact exactly like root sessions,
   including window threshold auto-compaction.
 - The effective value is read fresh on each hook call and tool execution, so a
@@ -287,10 +295,10 @@ session model is read with `session.get` when available, and the original model
 is restored if the session is still on the compact model (or the model cannot be
 checked). If the current model differs, the user switched it manually, so the
 restore is skipped to avoid clobbering it and the continuation still queues.
-After a successful (or skipped) restore the tool posts the same `continue` steer
-prompt unless the pending override is a `continue: false` idle override. A
-restore failure is logged and skips the continuation; a prompt failure is
-logged. On `session.compaction.failed` the pending override is cleared, the
+After a successful (or skipped) restore the tool posts the same hidden
+`continue` continuation (or the prompt fallback) unless the pending override
+is a `continue: false` idle override. A restore failure is logged and skips the
+continuation; a continuation failure is logged. On `session.compaction.failed` the pending override is cleared, the
 same checked restore runs, and no continuation is queued. On `session.deleted`
 the pending override is cleared without a restore. On plugin cleanup, pending
 overrides are cleared and each original model is restored best-effort; failures
@@ -427,8 +435,8 @@ Busy uses the live numeric semantics (`busy > idle` or busy with no idle is
 busy; `idle > busy` is idle; boolean compatibility kept); `archived` true or
 nonzero skips. It also skips sessions compacting or holding a pending/in-flight
 compaction override. Before admission it clears the session's tracked context,
-then calls `session.compact({ sessionID })` only and never `session.prompt`,
-so idle auto-compaction never posts a `continue` message. A failed compaction
+then calls `session.compact({ sessionID })` only and never `session.synthetic`
+or `session.prompt`, so idle auto-compaction never posts a `continue` message. A failed compaction
 does not retry until a later turn records a qualifying step.
 
 On a live settings or session-override change, `onSettingsChanged`
@@ -636,7 +644,7 @@ these lines are only visible in a service log or terminal run.
 - Window threshold auto-compaction logs a failed admission or switch and keeps
   its per-session latch until a compaction event, a below-window sample, or
   session deletion clears it, so a failing host does not loop. A host without
-  `session.compact`/`session.prompt` logs once and skips.
+  `session.compact` and no continuation (`session.synthetic`/`session.prompt`) logs once and skips.
 - Idle scheduling skips sessions below `idleCompactMinTokens` context tokens; at fire it skips
   missing, busy/archived, below-threshold, compacting, pending, and (by default)
   subagent sessions without retrying on later timers.
