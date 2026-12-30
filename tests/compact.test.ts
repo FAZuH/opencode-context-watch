@@ -1,5 +1,9 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { type PendingOverride, compactContextTool } from "../src/compact";
+import {
+	type PendingOverride,
+	compactContextTool,
+	handleCompactionEnded,
+} from "../src/compact";
 import type { CompactModel } from "../src/config";
 import type { ModelRef, SessionCommands, ToolContext } from "../src/types";
 
@@ -16,6 +20,9 @@ function sessionDouble(
 	over: {
 		compactError?: unknown;
 		promptError?: unknown;
+		syntheticError?: unknown;
+		syntheticMissing?: boolean;
+		promptMissing?: boolean;
 		model?: ModelRef;
 		getError?: unknown;
 		getMissing?: boolean;
@@ -29,9 +36,10 @@ function sessionDouble(
 	const calls: {
 		compact: unknown[];
 		prompt: unknown[];
+		synthetic: unknown[];
 		switchModel: unknown[];
 		order: string[];
-	} = { compact: [], prompt: [], switchModel: [], order: [] };
+	} = { compact: [], prompt: [], synthetic: [], switchModel: [], order: [] };
 	let current = over.model;
 	const session: SessionCommands = {
 		...(over.getMissing
@@ -61,11 +69,33 @@ function sessionDouble(
 			calls.order.push("compact");
 			if (over.compactError !== undefined) throw over.compactError;
 		},
-		prompt: async (input) => {
-			calls.prompt.push(input);
-			calls.order.push("prompt");
-			if (over.promptError !== undefined) throw over.promptError;
-		},
+		...(over.syntheticMissing
+			? {}
+			: {
+					synthetic: async (input: {
+						sessionID: string;
+						text: string;
+						resume?: boolean;
+						delivery?: "steer" | "queue";
+					}) => {
+						calls.synthetic.push(input);
+						calls.order.push("synthetic");
+						if (over.syntheticError !== undefined) throw over.syntheticError;
+					},
+				}),
+		...(over.promptMissing
+			? {}
+			: {
+					prompt: async (input: {
+						sessionID: string;
+						text: string;
+						delivery: "steer";
+					}) => {
+						calls.prompt.push(input);
+						calls.order.push("prompt");
+						if (over.promptError !== undefined) throw over.promptError;
+					},
+				}),
 	};
 	return {
 		session,
@@ -84,7 +114,7 @@ describe("compact_context tool", () => {
 		expect(tool.input).toEqual({ type: "object", properties: {} });
 	});
 
-	test("compacts the calling session then posts a continue steer prompt", async () => {
+	test("compacts the calling session then posts a hidden continue steer", async () => {
 		const { session, calls } = sessionDouble();
 		const result = await compactContextTool(session).execute(
 			{},
@@ -92,18 +122,92 @@ describe("compact_context tool", () => {
 		);
 
 		expect(calls.compact).toEqual([{ sessionID: "s-42" }]);
-		expect(calls.prompt).toEqual([
+		expect(calls.synthetic).toEqual([
 			{
 				sessionID: "s-42",
 				text: "continue",
+				resume: true,
 				delivery: "steer",
 			},
 		]);
-		expect(calls.order).toEqual(["compact", "prompt"]);
+		expect(calls.prompt).toEqual([]);
+		expect(calls.order).toEqual(["compact", "synthetic"]);
 		expect(typeof result.content).toBe("string");
 	});
 
-	test("a compaction conflict identified by _tag skips the prompt and returns a failure", async () => {
+	test("keeps the active-turn steer path for the synthetic continue", async () => {
+		const { session, calls } = sessionDouble();
+		let active = true;
+		const compact = session.compact;
+		session.compact = async (input) => {
+			calls.order.push(`compact:active=${active}`);
+			await compact?.(input);
+		};
+		const synthetic = session.synthetic;
+		session.synthetic = async (input) => {
+			calls.order.push(`synthetic:active=${active}`);
+			await synthetic?.(input);
+			active = false;
+		};
+
+		const result = await compactContextTool(session).execute(
+			{},
+			toolContext("s-1"),
+		);
+
+		expect(calls.synthetic).toEqual([
+			{
+				sessionID: "s-1",
+				text: "continue",
+				resume: true,
+				delivery: "steer",
+			},
+		]);
+		expect(calls.order).toEqual([
+			"compact:active=true",
+			"compact",
+			"synthetic:active=true",
+			"synthetic",
+		]);
+		expect(result.content).toContain("Compaction requested");
+	});
+
+	test("falls back to a steer prompt when the host has no synthetic", async () => {
+		const { session, calls } = sessionDouble({ syntheticMissing: true });
+		const result = await compactContextTool(session).execute(
+			{},
+			toolContext("s-42"),
+		);
+
+		expect(calls.compact).toEqual([{ sessionID: "s-42" }]);
+		expect(calls.synthetic).toEqual([]);
+		expect(calls.prompt).toEqual([
+			{ sessionID: "s-42", text: "continue", delivery: "steer" },
+		]);
+		expect(calls.order).toEqual(["compact", "prompt"]);
+		expect(result.content).toContain("Compaction requested");
+	});
+
+	test("a host with synthetic but no prompt still compacts and resumes", async () => {
+		const { session, calls } = sessionDouble({ promptMissing: true });
+		const result = await compactContextTool(session).execute(
+			{},
+			toolContext("s-42"),
+		);
+
+		expect(calls.compact).toEqual([{ sessionID: "s-42" }]);
+		expect(calls.synthetic).toEqual([
+			{
+				sessionID: "s-42",
+				text: "continue",
+				resume: true,
+				delivery: "steer",
+			},
+		]);
+		expect(result.content).toContain("Compaction requested");
+	});
+
+	test("a compaction conflict identified by _tag skips the continuation and returns a failure", async () => {
 		const conflict = Object.assign(new Error("busy"), {
 			_tag: "CompactionConflictError",
 		});
@@ -113,20 +217,22 @@ describe("compact_context tool", () => {
 			toolContext("s-1"),
 		);
 
+		expect(calls.synthetic).toEqual([]);
 		expect(calls.prompt).toEqual([]);
 		expect(result.content).toContain("already pending");
 	});
 
-	test("a prompt conflict identified by name returns a failure after compaction", async () => {
+	test("a continuation conflict identified by name returns a failure after compaction", async () => {
 		const conflict = new Error("busy");
 		conflict.name = "PromptConflictError";
-		const { session, calls } = sessionDouble({ promptError: conflict });
+		const { session, calls } = sessionDouble({ syntheticError: conflict });
 		const result = await compactContextTool(session).execute(
 			{},
 			toolContext("s-1"),
 		);
 
 		expect(calls.compact).toEqual([{ sessionID: "s-1" }]);
+		expect(calls.synthetic).toHaveLength(1);
 		expect(result.content).toContain("already pending");
 	});
 
@@ -151,10 +257,18 @@ describe("compact_context tool", () => {
 		expect(result.content).toContain("session");
 	});
 
-	test("a host without compact and prompt returns a failure", async () => {
-		const result = await compactContextTool({}).execute({}, toolContext("s-1"));
-
-		expect(result.content).toContain("does not support");
+	test("a host without compact or continuation returns a failure", async () => {
+		expect(
+			(await compactContextTool({}).execute({}, toolContext("s-1"))).content,
+		).toContain("does not support");
+		expect(
+			(
+				await compactContextTool({ compact: async () => {} }).execute(
+					{},
+					toolContext("s-1"),
+				)
+			).content,
+		).toContain("does not support");
 	});
 
 	test("no compactModel keeps the existing flow without reading or switching models", async () => {
@@ -166,10 +280,16 @@ describe("compact_context tool", () => {
 
 		expect(calls.switchModel).toEqual([]);
 		expect(calls.compact).toEqual([{ sessionID: "s-1" }]);
-		expect(calls.prompt).toEqual([
-			{ sessionID: "s-1", text: "continue", delivery: "steer" },
+		expect(calls.synthetic).toEqual([
+			{
+				sessionID: "s-1",
+				text: "continue",
+				resume: true,
+				delivery: "steer",
+			},
 		]);
-		expect(calls.order).toEqual(["compact", "prompt"]);
+		expect(calls.prompt).toEqual([]);
+		expect(calls.order).toEqual(["compact", "synthetic"]);
 		expect(result.content).toContain("Compaction requested");
 	});
 
@@ -215,11 +335,46 @@ describe("compact_context tool", () => {
 
 		expect(calls.switchModel).toEqual([]);
 		expect(calls.compact).toEqual([{ sessionID: "s-1" }]);
-		expect(calls.prompt).toEqual([
-			{ sessionID: "s-1", text: "continue", delivery: "steer" },
+		expect(calls.synthetic).toEqual([
+			{
+				sessionID: "s-1",
+				text: "continue",
+				resume: true,
+				delivery: "steer",
+			},
 		]);
-		expect(calls.order).toEqual(["get", "compact", "prompt"]);
+		expect(calls.prompt).toEqual([]);
+		expect(calls.order).toEqual(["get", "compact", "synthetic"]);
 		expect(pending.size).toBe(0);
+	});
+
+	test("a host default variant equals an unset variant for comparison and restore", async () => {
+		const pending = new Map<string, PendingOverride>();
+		const { session, calls } = sessionDouble({
+			model: { ...BIG, variant: "default" },
+		});
+		await compactContextTool(session, {
+			...withModel(FAST),
+			pending,
+		}).execute({}, toolContext("s-1"));
+		expect(pending.get("s-1")?.original).toEqual(BIG);
+
+		session.get = async () => ({
+			data: { model: { ...FAST, variant: "default" } },
+		});
+		await handleCompactionEnded(session, "s-1", pending);
+		expect(calls.switchModel).toEqual([
+			{ sessionID: "s-1", model: FAST },
+			{ sessionID: "s-1", model: BIG },
+		]);
+		expect(calls.synthetic).toEqual([
+			{
+				sessionID: "s-1",
+				text: "continue",
+				resume: true,
+				delivery: "steer",
+			},
+		]);
 	});
 
 	test("a variant difference counts as a model change", async () => {
@@ -359,8 +514,13 @@ describe("compact_context tool", () => {
 
 			expect(calls.switchModel).toEqual([]);
 			expect(calls.compact).toHaveLength(2);
-			expect(calls.prompt).toHaveLength(2);
-			expect(calls.order).toEqual(["compact", "prompt", "compact", "prompt"]);
+			expect(calls.synthetic).toHaveLength(2);
+			expect(calls.order).toEqual([
+				"compact",
+				"synthetic",
+				"compact",
+				"synthetic",
+			]);
 			expect(pending.size).toBe(0);
 			expect(error).toHaveBeenCalledTimes(1);
 			expect(String(error.mock.calls[0]?.[0])).toContain(
@@ -384,7 +544,7 @@ describe("compact_context tool", () => {
 			);
 
 			expect(calls.switchModel).toEqual([]);
-			expect(calls.order).toEqual(["compact", "prompt"]);
+			expect(calls.order).toEqual(["compact", "synthetic"]);
 			expect(String(error.mock.calls[0]?.[0])).toContain(
 				"compact model override skipped",
 			);
@@ -405,7 +565,7 @@ describe("compact_context tool", () => {
 				toolContext("s-1"),
 			);
 			expect(failed.calls.switchModel).toEqual([]);
-			expect(failed.calls.order).toEqual(["get", "compact", "prompt"]);
+			expect(failed.calls.order).toEqual(["get", "compact", "synthetic"]);
 			expect(
 				error.mock.calls
 					.map((call) => String(call[0]))
@@ -418,7 +578,7 @@ describe("compact_context tool", () => {
 				toolContext("s-1"),
 			);
 			expect(missing.calls.switchModel).toEqual([]);
-			expect(missing.calls.order).toEqual(["get", "compact", "prompt"]);
+			expect(missing.calls.order).toEqual(["get", "compact", "synthetic"]);
 			expect(
 				error.mock.calls
 					.map((call) => String(call[0]))
@@ -532,8 +692,13 @@ describe("compact_context tool", () => {
 		}).execute({}, toolContext("sub-1"));
 
 		expect(calls.compact).toEqual([{ sessionID: "sub-1" }]);
-		expect(calls.prompt).toEqual([
-			{ sessionID: "sub-1", text: "continue", delivery: "steer" },
+		expect(calls.synthetic).toEqual([
+			{
+				sessionID: "sub-1",
+				text: "continue",
+				resume: true,
+				delivery: "steer",
+			},
 		]);
 		expect(result.content).toContain("Compaction requested");
 	});
@@ -545,7 +710,7 @@ describe("compact_context tool", () => {
 			isSubagent: () => false,
 		}).execute({}, toolContext("root-1"));
 		expect(root.calls.compact).toEqual([{ sessionID: "root-1" }]);
-		expect(root.calls.prompt).toHaveLength(1);
+		expect(root.calls.synthetic).toHaveLength(1);
 
 		const failed = sessionDouble({ model: BIG });
 		await compactContextTool(failed.session, {
@@ -555,6 +720,6 @@ describe("compact_context tool", () => {
 			},
 		}).execute({}, toolContext("unknown-1"));
 		expect(failed.calls.compact).toEqual([{ sessionID: "unknown-1" }]);
-		expect(failed.calls.prompt).toHaveLength(1);
+		expect(failed.calls.synthetic).toHaveLength(1);
 	});
 });

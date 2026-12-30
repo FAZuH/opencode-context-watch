@@ -90,6 +90,8 @@ interface Fix {
 		model: ModelRef;
 	}) => unknown;
 	promptFails?: unknown;
+	syntheticFails?: unknown;
+	noSynthetic?: boolean;
 }
 
 interface StatusResult {
@@ -152,9 +154,10 @@ function fakeContext(fix: Fix = {}) {
 	const calls: {
 		compact: unknown[];
 		prompt: unknown[];
+		synthetic: unknown[];
 		switchModel: unknown[];
 		order: string[];
-	} = { compact: [], prompt: [], switchModel: [], order: [] };
+	} = { compact: [], prompt: [], synthetic: [], switchModel: [], order: [] };
 	let currentModel = fix.sessionModel;
 	let getCalls = 0;
 
@@ -249,6 +252,15 @@ function fakeContext(fix: Fix = {}) {
 				calls.order.push("compact");
 				if (fix.compactFails !== undefined) throw fix.compactFails;
 			},
+			...(fix.noSynthetic
+				? {}
+				: {
+						synthetic: async (input) => {
+							calls.synthetic.push(input);
+							calls.order.push("synthetic");
+							if (fix.syntheticFails !== undefined) throw fix.syntheticFails;
+						},
+					}),
 			prompt: async (input) => {
 				calls.prompt.push(input);
 				calls.order.push("prompt");
@@ -774,8 +786,13 @@ describe("subagent threshold behavior", () => {
 		const tool = fake.toolDefinition() as ToolDefinition;
 		const result = await tool.execute({}, { sessionID: "root-1" });
 		expect(fake.calls().compact).toEqual([{ sessionID: "root-1" }]);
-		expect(fake.calls().prompt).toEqual([
-			{ sessionID: "root-1", text: "continue", delivery: "steer" },
+		expect(fake.calls().synthetic).toEqual([
+			{
+				sessionID: "root-1",
+				text: "continue",
+				resume: true,
+				delivery: "steer",
+			},
 		]);
 		expect(result.content).toContain("Compaction requested");
 	});
@@ -799,6 +816,7 @@ describe("subagent threshold behavior", () => {
 			const result = await tool.execute({}, { sessionID: "sub" });
 			expect(result.content).toContain("disabled for subagent sessions");
 			expect(fake.calls().compact).toEqual([]);
+			expect(fake.calls().synthetic).toEqual([]);
 			expect(fake.calls().prompt).toEqual([]);
 			expect(fake.calls().switchModel).toEqual([]);
 
@@ -829,8 +847,8 @@ describe("subagent threshold behavior", () => {
 		const result = await tool.execute({}, { sessionID: "sub" });
 		expect(result.content).toContain("Compaction requested");
 		expect(fake.calls().compact).toEqual([{ sessionID: "sub" }]);
-		expect(fake.calls().prompt).toEqual([
-			{ sessionID: "sub", text: "continue", delivery: "steer" },
+		expect(fake.calls().synthetic).toEqual([
+			{ sessionID: "sub", text: "continue", resume: true, delivery: "steer" },
 		]);
 	});
 
@@ -849,6 +867,7 @@ describe("subagent threshold behavior", () => {
 			"disabled for subagent sessions",
 		);
 		expect(fake.calls().compact).toEqual([]);
+		expect(fake.calls().synthetic).toEqual([]);
 		expect(fake.calls().prompt).toEqual([]);
 
 		writeSetting("compactSubagents", true);
@@ -856,7 +875,7 @@ describe("subagent threshold behavior", () => {
 		const allowed = await tool.execute({}, { sessionID: "sub" });
 		expect(allowed.content).toContain("Compaction requested");
 		expect(fake.calls().compact).toEqual([{ sessionID: "sub" }]);
-		expect(fake.calls().prompt).toHaveLength(1);
+		expect(fake.calls().synthetic).toHaveLength(1);
 
 		writeSetting("compactSubagents", false);
 		await fake.emit(stepEnded("sub", { input: 60_000 }));
@@ -878,6 +897,7 @@ describe("subagent threshold behavior", () => {
 		const disabled = await tool.execute({}, { sessionID: "root" });
 		expect(disabled.content).toContain("threshold compaction is off");
 		expect(fake.calls().compact).toEqual([]);
+		expect(fake.calls().synthetic).toEqual([]);
 		expect(fake.calls().prompt).toEqual([]);
 		const status = await fake.status("root");
 		expect(status.status?.warnPercent).toBeNull();
@@ -957,6 +977,7 @@ describe("subagent threshold behavior", () => {
 		const result = await tool.execute({}, { sessionID: "sub" });
 		expect(result.content).toContain("disabled for subagent sessions");
 		expect(fake.calls().compact).toEqual([]);
+		expect(fake.calls().synthetic).toEqual([]);
 		expect(fake.calls().prompt).toEqual([]);
 	});
 });
@@ -980,12 +1001,13 @@ describe("window threshold auto-compaction", () => {
 			"automatic compaction at 300,000 tokens",
 		);
 		expect(fake.calls().compact).toEqual([]);
+		expect(fake.calls().synthetic).toEqual([]);
 		expect(fake.calls().prompt).toEqual([]);
 
 		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
 		expect(fake.calls().compact).toEqual([{ sessionID: "s1" }]);
-		expect(fake.calls().prompt).toEqual([
-			{ sessionID: "s1", text: "continue", delivery: "steer" },
+		expect(fake.calls().synthetic).toEqual([
+			{ sessionID: "s1", text: "continue", resume: true, delivery: "steer" },
 		]);
 	});
 
@@ -1000,7 +1022,7 @@ describe("window threshold auto-compaction", () => {
 		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
 
 		expect(fake.calls().compact).toEqual([{ sessionID: "s1" }]);
-		expect(fake.calls().prompt).toHaveLength(1);
+		expect(fake.calls().synthetic).toHaveLength(1);
 	});
 
 	test("two plugin instances on one session enqueue one compaction and one continue", async () => {
@@ -1016,9 +1038,10 @@ describe("window threshold auto-compaction", () => {
 		expect([...a.calls().compact, ...b.calls().compact]).toEqual([
 			{ sessionID: "s1" },
 		]);
-		expect([...a.calls().prompt, ...b.calls().prompt]).toEqual([
-			{ sessionID: "s1", text: "continue", delivery: "steer" },
+		expect([...a.calls().synthetic, ...b.calls().synthetic]).toEqual([
+			{ sessionID: "s1", text: "continue", resume: true, delivery: "steer" },
 		]);
+		expect([...a.calls().prompt, ...b.calls().prompt]).toEqual([]);
 
 		await Promise.all([
 			a.emit(sessionEvent("session.compaction.ended", "s1")),
@@ -1057,15 +1080,17 @@ describe("window threshold auto-compaction", () => {
 			1,
 		);
 		expect([...a.calls().compact, ...b.calls().compact]).toHaveLength(1);
+		expect([...a.calls().synthetic, ...b.calls().synthetic]).toEqual([]);
 		expect([...a.calls().prompt, ...b.calls().prompt]).toEqual([]);
 
 		await Promise.all([
 			a.emit(sessionEvent("session.compaction.ended", "s1")),
 			b.emit(sessionEvent("session.compaction.ended", "s1")),
 		]);
-		expect([...a.calls().prompt, ...b.calls().prompt]).toEqual([
-			{ sessionID: "s1", text: "continue", delivery: "steer" },
+		expect([...a.calls().synthetic, ...b.calls().synthetic]).toEqual([
+			{ sessionID: "s1", text: "continue", resume: true, delivery: "steer" },
 		]);
+		expect([...a.calls().prompt, ...b.calls().prompt]).toEqual([]);
 		await a.dispose();
 		await b.dispose();
 	});
@@ -1146,6 +1171,7 @@ describe("window threshold auto-compaction", () => {
 			{ sessionID: "s1", model: FAST },
 		]);
 		expect(fake.calls().compact).toEqual([{ sessionID: "s1" }]);
+		expect(fake.calls().synthetic).toEqual([]);
 		expect(fake.calls().prompt).toEqual([]);
 
 		await fake.emit(sessionEvent("session.compaction.ended", "s1"));
@@ -1153,8 +1179,8 @@ describe("window threshold auto-compaction", () => {
 			{ sessionID: "s1", model: FAST },
 			{ sessionID: "s1", model: BIG },
 		]);
-		expect(fake.calls().prompt).toEqual([
-			{ sessionID: "s1", text: "continue", delivery: "steer" },
+		expect(fake.calls().synthetic).toEqual([
+			{ sessionID: "s1", text: "continue", resume: true, delivery: "steer" },
 		]);
 	});
 
@@ -1460,6 +1486,30 @@ describe("compact_context registration", () => {
 		const result = await tool.execute({}, { sessionID: "s-9" });
 
 		expect(fake.calls().compact).toEqual([{ sessionID: "s-9" }]);
+		expect(fake.calls().synthetic).toEqual([
+			{
+				sessionID: "s-9",
+				text: "continue",
+				resume: true,
+				delivery: "steer",
+			},
+		]);
+		expect(fake.calls().prompt).toEqual([]);
+		expect(fake.calls().order).toEqual(["compact", "synthetic"]);
+		expect(typeof result.content).toBe("string");
+	});
+
+	test("falls back to a steer prompt when the host has no synthetic", async () => {
+		const fake = await start({
+			tool: true,
+			models: MODELS,
+			noSynthetic: true,
+		});
+		const tool = fake.toolDefinition() as ToolDefinition;
+		const result = await tool.execute({}, { sessionID: "s-9" });
+
+		expect(fake.calls().compact).toEqual([{ sessionID: "s-9" }]);
+		expect(fake.calls().synthetic).toEqual([]);
 		expect(fake.calls().prompt).toEqual([
 			{
 				sessionID: "s-9",
@@ -1468,10 +1518,10 @@ describe("compact_context registration", () => {
 			},
 		]);
 		expect(fake.calls().order).toEqual(["compact", "prompt"]);
-		expect(typeof result.content).toBe("string");
+		expect(result.content).toContain("Compaction requested");
 	});
 
-	test("a compaction conflict returns a failure result and skips the prompt", async () => {
+	test("a compaction conflict returns a failure result and skips the continuation", async () => {
 		const conflict = Object.assign(new Error("busy"), {
 			_tag: "CompactionConflictError",
 		});
@@ -1483,6 +1533,7 @@ describe("compact_context registration", () => {
 		const tool = fake.toolDefinition() as ToolDefinition;
 		const result = await tool.execute({}, { sessionID: "s-9" });
 
+		expect(fake.calls().synthetic).toEqual([]);
 		expect(fake.calls().prompt).toEqual([]);
 		expect(result.content).toContain("already pending");
 	});
@@ -1540,6 +1591,7 @@ describe("compact model override", () => {
 			{ sessionID: "s-1", model: FAST },
 		]);
 		expect(fake.calls().compact).toEqual([{ sessionID: "s-1" }]);
+		expect(fake.calls().synthetic).toEqual([]);
 		expect(fake.calls().prompt).toEqual([]);
 		expect(fake.calls().order).toEqual(["switchModel:acme/fast", "compact"]);
 		expect(result.content).toContain("Compaction requested");
@@ -1550,6 +1602,34 @@ describe("compact model override", () => {
 			{ sessionID: "s-1", model: FAST },
 			{ sessionID: "s-1", model: BIG },
 		]);
+		expect(fake.calls().synthetic).toEqual([
+			{ sessionID: "s-1", text: "continue", resume: true, delivery: "steer" },
+		]);
+		expect(fake.calls().order).toEqual([
+			"switchModel:acme/fast",
+			"compact",
+			"switchModel:acme/big",
+			"synthetic",
+		]);
+
+		await fake.emit(sessionEvent("session.compaction.ended", "s-1"));
+		expect(fake.calls().switchModel).toHaveLength(2);
+		expect(fake.calls().synthetic).toHaveLength(1);
+	});
+
+	test("the override restore path falls back to prompt when synthetic is missing", async () => {
+		const fake = await start({
+			tool: true,
+			models: MODELS,
+			options: COMPACT_OPTIONS,
+			sessionModel: BIG,
+			noSynthetic: true,
+		});
+		const tool = fake.toolDefinition() as ToolDefinition;
+		await tool.execute({}, { sessionID: "s-1" });
+		await fake.emit(sessionEvent("session.compaction.ended", "s-1"));
+
+		expect(fake.calls().synthetic).toEqual([]);
 		expect(fake.calls().prompt).toEqual([
 			{ sessionID: "s-1", text: "continue", delivery: "steer" },
 		]);
@@ -1559,10 +1639,6 @@ describe("compact model override", () => {
 			"switchModel:acme/big",
 			"prompt",
 		]);
-
-		await fake.emit(sessionEvent("session.compaction.ended", "s-1"));
-		expect(fake.calls().switchModel).toHaveLength(2);
-		expect(fake.calls().prompt).toHaveLength(1);
 	});
 
 	test("compaction.failed restores the original model and never continues", async () => {
@@ -1580,10 +1656,12 @@ describe("compact model override", () => {
 			{ sessionID: "s-1", model: FAST },
 			{ sessionID: "s-1", model: BIG },
 		]);
+		expect(fake.calls().synthetic).toEqual([]);
 		expect(fake.calls().prompt).toEqual([]);
 
 		await fake.emit(sessionEvent("session.compaction.ended", "s-1"));
 		expect(fake.calls().switchModel).toHaveLength(2);
+		expect(fake.calls().synthetic).toEqual([]);
 		expect(fake.calls().prompt).toEqual([]);
 	});
 
@@ -1610,11 +1688,13 @@ describe("compact model override", () => {
 			"compact",
 			"switchModel:acme/big",
 		]);
+		expect(fake.calls().synthetic).toEqual([]);
 		expect(fake.calls().prompt).toEqual([]);
 		expect(result.content).toContain("already pending");
 
 		await fake.emit(sessionEvent("session.compaction.ended", "s-1"));
 		expect(fake.calls().switchModel).toHaveLength(2);
+		expect(fake.calls().synthetic).toEqual([]);
 		expect(fake.calls().prompt).toEqual([]);
 	});
 
@@ -1633,6 +1713,7 @@ describe("compact model override", () => {
 
 			expect(fake.calls().switchModel).toHaveLength(1);
 			expect(fake.calls().compact).toEqual([]);
+			expect(fake.calls().synthetic).toEqual([]);
 			expect(fake.calls().prompt).toEqual([]);
 			expect(result.content).toContain("Could not switch to the compact model");
 			expect(result.content).toContain("not started");
@@ -1660,6 +1741,7 @@ describe("compact model override", () => {
 				{ sessionID: "s-1", model: FAST },
 				{ sessionID: "s-1", model: BIG },
 			]);
+			expect(fake.calls().synthetic).toEqual([]);
 			expect(fake.calls().prompt).toEqual([]);
 			expect(
 				error.mock.calls
@@ -1685,14 +1767,14 @@ describe("compact model override", () => {
 		await tool.execute({}, { sessionID: "s-1" });
 
 		expect(fake.calls().switchModel).toEqual([]);
-		expect(fake.calls().order).toEqual(["compact", "prompt"]);
-		expect(fake.calls().prompt).toEqual([
-			{ sessionID: "s-1", text: "continue", delivery: "steer" },
+		expect(fake.calls().order).toEqual(["compact", "synthetic"]);
+		expect(fake.calls().synthetic).toEqual([
+			{ sessionID: "s-1", text: "continue", resume: true, delivery: "steer" },
 		]);
 
 		await fake.emit(sessionEvent("session.compaction.ended", "s-1"));
 		expect(fake.calls().switchModel).toEqual([]);
-		expect(fake.calls().prompt).toHaveLength(1);
+		expect(fake.calls().synthetic).toHaveLength(1);
 	});
 
 	test("a host without switchModel falls back to the default flow and warns once", async () => {
@@ -1712,9 +1794,9 @@ describe("compact model override", () => {
 			expect(fake.calls().switchModel).toEqual([]);
 			expect(fake.calls().order).toEqual([
 				"compact",
-				"prompt",
+				"synthetic",
 				"compact",
-				"prompt",
+				"synthetic",
 			]);
 			expect(error).toHaveBeenCalledTimes(1);
 			expect(String(error.mock.calls[0]?.[0])).toContain(
@@ -1739,7 +1821,7 @@ describe("compact model override", () => {
 			await tool.execute({}, { sessionID: "s-1" });
 
 			expect(fake.calls().switchModel).toEqual([]);
-			expect(fake.calls().order).toEqual(["compact", "prompt"]);
+			expect(fake.calls().order).toEqual(["compact", "synthetic"]);
 			expect(String(error.mock.calls[0]?.[0])).toContain(
 				"compact model override skipped",
 			);
@@ -1761,6 +1843,7 @@ describe("compact model override", () => {
 		expect(fake.calls().switchModel).toEqual([
 			{ sessionID: "s-1", model: FAST },
 		]);
+		expect(fake.calls().synthetic).toEqual([]);
 		expect(fake.calls().prompt).toEqual([]);
 
 		await fake.emit(sessionEvent("session.compaction.ended", "s-1"));
@@ -1768,8 +1851,8 @@ describe("compact model override", () => {
 			{ sessionID: "s-1", model: FAST },
 			{ sessionID: "s-1", model: BIG },
 		]);
-		expect(fake.calls().prompt).toEqual([
-			{ sessionID: "s-1", text: "continue", delivery: "steer" },
+		expect(fake.calls().synthetic).toEqual([
+			{ sessionID: "s-1", text: "continue", resume: true, delivery: "steer" },
 		]);
 	});
 
@@ -1788,17 +1871,17 @@ describe("compact model override", () => {
 		expect(fake.calls().switchModel).toEqual([
 			{ sessionID: "s-1", model: FAST },
 		]);
-		expect(fake.calls().prompt).toEqual([
-			{ sessionID: "s-1", text: "continue", delivery: "steer" },
+		expect(fake.calls().synthetic).toEqual([
+			{ sessionID: "s-1", text: "continue", resume: true, delivery: "steer" },
 		]);
 		expect(fake.calls().order).toEqual([
 			"switchModel:acme/fast",
 			"compact",
-			"prompt",
+			"synthetic",
 		]);
 	});
 
-	test("a prompt failure after restore leaves the original model selected and keeps the event loop alive", async () => {
+	test("a synthetic continuation failure after restore leaves the original model selected and keeps the event loop alive", async () => {
 		const error = spyOn(console, "error").mockImplementation(() => {});
 		try {
 			const fake = await start({
@@ -1806,7 +1889,7 @@ describe("compact model override", () => {
 				models: MODELS,
 				options: { ...COMPACT_OPTIONS, warnPercent: 0.5 },
 				sessionModel: BIG,
-				promptFails: new Error("prompt boom"),
+				syntheticFails: new Error("synthetic boom"),
 			});
 			const tool = fake.toolDefinition() as ToolDefinition;
 			await tool.execute({}, { sessionID: "s-1" });
@@ -1817,11 +1900,11 @@ describe("compact model override", () => {
 				{ sessionID: "s-1", model: BIG },
 			]);
 			expect(fake.sessionModel()).toEqual(BIG);
-			expect(fake.calls().prompt).toHaveLength(1);
+			expect(fake.calls().synthetic).toHaveLength(1);
 			expect(
 				error.mock.calls
 					.map((call) => String(call[0]))
-					.some((message) => message.includes("continuation prompt failed")),
+					.some((message) => message.includes("continuation failed")),
 			).toBe(true);
 
 			await fake.emit(stepEnded("s-1", { input: 90_000 }));
@@ -1852,6 +1935,7 @@ describe("compact model override", () => {
 				{ sessionID: "s-1", model: FAST },
 				{ sessionID: "s-1", model: BIG },
 			]);
+			expect(fake.calls().synthetic).toEqual([]);
 			expect(fake.calls().prompt).toEqual([]);
 			expect(fake.sessionModel()).toEqual(FAST);
 			expect(
@@ -1879,6 +1963,7 @@ describe("compact model override", () => {
 		expect(fake.calls().switchModel).toEqual([
 			{ sessionID: "s-1", model: FAST },
 		]);
+		expect(fake.calls().synthetic).toEqual([]);
 		expect(fake.calls().prompt).toEqual([]);
 	});
 
@@ -1897,6 +1982,7 @@ describe("compact model override", () => {
 			{ sessionID: "s-1", model: FAST },
 			{ sessionID: "s-1", model: BIG },
 		]);
+		expect(fake.calls().synthetic).toEqual([]);
 		expect(fake.calls().prompt).toEqual([]);
 	});
 

@@ -2,8 +2,9 @@
  * Narrow structural types for the OpenCode V2 plugin context members this
  * plugin calls. Verified against OpenCode 2.0.16 on 2026-09-25; session list
  * and time fields live-probed on 2026-12-18 (GET /api/session);
- * `experimental.step` hook live-probed on OpenCode 2.6.7 (2026-12-29). Widen
- * them only from a live probe, never from a package type.
+ * `experimental.step` hook live-probed on OpenCode 2.6.7 (2026-12-29);
+ * `session.synthetic` live-probed on OpenCode 2.7.0 (2026-12-30). Widen them
+ * only from a live probe, never from a package type.
  */
 
 export interface StepTokens {
@@ -108,6 +109,16 @@ export interface SessionCommands {
 		model: { providerID: string; id: string; variant?: string };
 	}): Promise<unknown>;
 	compact?(input: { sessionID: string }): Promise<unknown>;
+	/** Omit description/metadata so Rune renders no transcript line or bubble. */
+	synthetic?(input: {
+		sessionID: string;
+		text: string;
+		description?: string;
+		metadata?: Record<string, unknown>;
+		delivery?: "steer" | "queue";
+		resume?: boolean;
+		id?: string;
+	}): Promise<unknown>;
 	prompt?(input: {
 		sessionID: string;
 		text: string;

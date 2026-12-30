@@ -150,6 +150,7 @@ function makeFake(fix: Fix = {}) {
 	const calls = {
 		compact: [] as Array<{ sessionID: string }>,
 		prompt: [] as unknown[],
+		synthetic: [] as unknown[],
 		switchModel: [] as Array<{ sessionID: string; model: ModelRef }>,
 		order: [] as string[],
 		get: 0,
@@ -232,6 +233,10 @@ function makeFake(fix: Fix = {}) {
 			calls.order.push("compact");
 			if (fix.compactHandler) await fix.compactHandler(input);
 			if (compactError !== undefined) throw compactError;
+		},
+		synthetic: async (input: unknown) => {
+			calls.synthetic.push(input);
+			calls.order.push("synthetic");
 		},
 		prompt: async (input: unknown) => {
 			calls.prompt.push(input);
@@ -543,6 +548,7 @@ describe("idle auto-compaction", () => {
 			"high-interrupted",
 			"high-succeeded",
 		]);
+		expect(fake.calls.synthetic).toEqual([]);
 		expect(fake.calls.prompt).toEqual([]);
 	});
 
@@ -861,6 +867,7 @@ describe("idle auto-compaction", () => {
 			await schedule(fake, "s1");
 			await fake.advance(5 * MINUTE);
 			expect(fake.calls.compact).toHaveLength(2);
+			expect(fake.calls.synthetic).toEqual([]);
 			expect(fake.calls.prompt).toEqual([]);
 		} finally {
 			error.mockRestore();
@@ -883,7 +890,7 @@ describe("idle auto-compaction", () => {
 		expect(fake.calls.compact).toHaveLength(2);
 	});
 
-	test("compactModel switches, restores on ended and failed, and never posts continue", async () => {
+	test("compactModel switches, restores on ended and failed, and never posts a continuation", async () => {
 		const fake = await start({
 			options: { compactModel: FAST },
 			sessions: [
@@ -899,14 +906,17 @@ describe("idle auto-compaction", () => {
 			{ sessionID: "ended", model: FAST },
 			{ sessionID: "failed", model: FAST },
 		]);
+		expect(fake.calls.synthetic).toEqual([]);
 		expect(fake.calls.prompt).toEqual([]);
 
 		await fake.emit(sessionEvent("session.compaction.ended", "ended"));
 		expect(recordOf(fake.records, "ended").model).toEqual(BIG);
+		expect(fake.calls.synthetic).toEqual([]);
 		expect(fake.calls.prompt).toEqual([]);
 
 		await fake.emit(sessionEvent("session.compaction.failed", "failed"));
 		expect(recordOf(fake.records, "failed").model).toEqual(BIG);
+		expect(fake.calls.synthetic).toEqual([]);
 		expect(fake.calls.prompt).toEqual([]);
 	});
 
@@ -928,6 +938,7 @@ describe("idle auto-compaction", () => {
 				{ sessionID: "s1", model: BIG },
 			]);
 			expect(recordOf(fake.records, "s1").model).toEqual(BIG);
+			expect(fake.calls.synthetic).toEqual([]);
 			expect(fake.calls.prompt).toEqual([]);
 			expect(fake.calls.order).toEqual([
 				"switchModel:acme/fast",
@@ -956,6 +967,7 @@ describe("idle auto-compaction", () => {
 				{ sessionID: "s1", model: FAST },
 			]);
 			expect(fake.calls.compact).toEqual([]);
+			expect(fake.calls.synthetic).toEqual([]);
 			expect(fake.calls.prompt).toEqual([]);
 			expect(recordOf(fake.records, "s1").model).toEqual(BIG);
 			expect(
@@ -1007,6 +1019,7 @@ describe("idle auto-compaction", () => {
 			{ sessionID: "s1", model: BIG },
 		]);
 		expect(recordOf(fake.records, "s1").model).toEqual(BIG);
+		expect(fake.calls.synthetic).toEqual([]);
 		expect(fake.calls.prompt).toEqual([]);
 	});
 
@@ -1036,6 +1049,7 @@ describe("idle auto-compaction", () => {
 		await flush();
 		expect(fake.calls.switchModel).toHaveLength(2);
 		expect(fake.calls.compact).toHaveLength(1);
+		expect(fake.calls.synthetic).toEqual([]);
 		expect(fake.calls.prompt).toEqual([]);
 	});
 
@@ -1064,6 +1078,7 @@ describe("idle auto-compaction", () => {
 		gate.resolve();
 		await flush();
 		expect(fake.calls.switchModel).toHaveLength(2);
+		expect(fake.calls.synthetic).toEqual([]);
 		expect(fake.calls.prompt).toEqual([]);
 		await fake.emit(sessionEvent("session.compaction.ended", "s1"));
 		expect(fake.calls.switchModel).toHaveLength(2);
@@ -1253,6 +1268,7 @@ describe("idle auto-compaction", () => {
 		gate.resolve();
 		await flush();
 		expect(fake.calls.switchModel).toHaveLength(2);
+		expect(fake.calls.synthetic).toEqual([]);
 		expect(fake.calls.prompt).toEqual([]);
 		await fake.advance(10 * MINUTE);
 		expect(fake.calls.compact).toHaveLength(1);
