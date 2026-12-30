@@ -2050,10 +2050,27 @@ describe("snapshot RPC", () => {
 		expect(
 			await fake.setSetting({ key: "thresholdCompact", value: false }),
 		).toEqual({ ok: true });
-		const globalOff = await fake.snapshot();
 		expect(
-			globalOff.sessions.find((session) => session.sessionID === "s1"),
-		).toMatchObject({ thresholdCompact: false });
+			await fake.setSetting({ key: "compactSubagents", value: true }),
+		).toEqual({ ok: true });
+		expect(
+			await fake.resetSessionOverride({
+				sessionID: "s1",
+				key: "thresholdCompact",
+			}),
+		).toEqual({ ok: true });
+		expect(
+			await fake.resetSessionOverride({
+				sessionID: "s1",
+				key: "compactSubagents",
+			}),
+		).toEqual({ ok: true });
+		const globalApplied = await fake.snapshot();
+		for (const id of ["s1", "child"]) {
+			expect(
+				globalApplied.sessions.find((session) => session.sessionID === id),
+			).toMatchObject({ thresholdCompact: false, compactSubagents: true });
+		}
 	});
 
 	test("reports session state and execution outcome", async () => {
