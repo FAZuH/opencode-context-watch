@@ -171,6 +171,8 @@ const SESSION_SNAPSHOT_SCHEMA = {
 		compaction: COMPACTION_SNAPSHOT_SCHEMA,
 		idle: IDLE_SNAPSHOT_SCHEMA,
 		overrideCount: { type: "number" },
+		thresholdCompact: { type: "boolean" },
+		compactSubagents: { type: "boolean" },
 		subagents: {
 			type: "array",
 			items: SUBAGENT_SNAPSHOT_SCHEMA,
@@ -184,6 +186,8 @@ const SESSION_SNAPSHOT_SCHEMA = {
 		"compaction",
 		"idle",
 		"overrideCount",
+		"thresholdCompact",
+		"compactSubagents",
 		"subagents",
 	],
 	additionalProperties: false,

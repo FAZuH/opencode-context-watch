@@ -2006,6 +2006,56 @@ describe("snapshot RPC", () => {
 		});
 	});
 
+	test("reports effective thresholdCompact and compactSubagents per session", async () => {
+		const fake = await start({
+			options: OPTIONS,
+			models: MODELS,
+			rpc: true,
+			parentIDs: { child: "s1" },
+		});
+		await fake.emit({
+			type: "session.created",
+			data: { sessionID: "s1", title: "Parent" },
+		});
+		await fake.emit({
+			type: "session.created",
+			data: { sessionID: "child", parentID: "s1", title: "Child" },
+		});
+		const initial = await fake.snapshot();
+		expect(
+			initial.sessions.find((session) => session.sessionID === "s1"),
+		).toMatchObject({ thresholdCompact: true, compactSubagents: false });
+
+		expect(
+			await fake.setSessionOverride({
+				sessionID: "s1",
+				key: "thresholdCompact",
+				value: false,
+			}),
+		).toEqual({ ok: true });
+		expect(
+			await fake.setSessionOverride({
+				sessionID: "s1",
+				key: "compactSubagents",
+				value: true,
+			}),
+		).toEqual({ ok: true });
+		const overridden = await fake.snapshot();
+		for (const id of ["s1", "child"]) {
+			expect(
+				overridden.sessions.find((session) => session.sessionID === id),
+			).toMatchObject({ thresholdCompact: false, compactSubagents: true });
+		}
+
+		expect(
+			await fake.setSetting({ key: "thresholdCompact", value: false }),
+		).toEqual({ ok: true });
+		const globalOff = await fake.snapshot();
+		expect(
+			globalOff.sessions.find((session) => session.sessionID === "s1"),
+		).toMatchObject({ thresholdCompact: false });
+	});
+
 	test("reports session state and execution outcome", async () => {
 		const fake = await start({ options: OPTIONS, models: MODELS, rpc: true });
 		await fake.emit(

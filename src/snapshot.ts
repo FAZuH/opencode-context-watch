@@ -55,6 +55,8 @@ export interface SessionSnapshot {
 	compaction: SessionCompactionSnapshot;
 	idle: IdleSnapshot;
 	overrideCount: number;
+	thresholdCompact: boolean;
+	compactSubagents: boolean;
 	subagents: SubagentSnapshot[];
 }
 

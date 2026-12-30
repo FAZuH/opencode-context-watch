@@ -31,7 +31,7 @@ split along; use them in code, docs and reviews.
 | **Session metadata** | Per-session `title`, `directory`, `parentID`, `agent`, and `model` tracked from `session.created`/`session.renamed`, with a cached lazy `ctx.session.get` fallback; cleared on `session.deleted`. |
 | **Execution start** | Per-session timestamp recorded on `session.execution.started`, cleared on `session.execution.succeeded/failed/interrupted` and `session.deleted`; drives running-subagent elapsed time and the `busy` state. |
 | **Compaction metadata** | Per-session `startedAt` and optional `reason` recorded on `session.compaction.started`, cleared on compaction end/failure and deletion. |
-| **Session snapshot** | Per-instance `snapshot` RPC result for tracked sessions: identity, state/outcome, context usage, compaction state, idle snapshot, and running direct-child subagents. `idleStatus` keeps its narrower shape. |
+| **Session snapshot** | Per-instance `snapshot` RPC result for tracked sessions: identity, state/outcome, context usage, compaction state, idle snapshot, effective `thresholdCompact` and `compactSubagents`, and running direct-child subagents. `idleStatus` keeps its narrower shape. |
 | **Activity change** | Best-effort `activityChanged` event `{ sessionID?, kind? }` emitted on execution start/end, session created/renamed/deleted, and compaction start/end/fail so panels refresh snapshots without polling. |
 
 ## Module map
