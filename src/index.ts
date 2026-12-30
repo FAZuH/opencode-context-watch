@@ -443,9 +443,14 @@ export default {
 						lastStepAt.get(sessionID),
 					);
 					const resolved = resolvedMap.get(sessionID);
+					const ownerID = resolved?.ownerID ?? sessionID;
 					const overrideCount = Object.keys(
-						readSessionOverrides(resolved?.ownerID ?? sessionID),
+						readSessionOverrides(ownerID),
 					).length;
+					const effectiveSettings = applySessionOverrides(
+						snapshotState.global,
+						snapshotState.overrides[ownerID] ?? {},
+					);
 					sessions.push({
 						sessionID,
 						...(meta.title !== undefined ? { title: meta.title } : {}),
@@ -479,6 +484,8 @@ export default {
 						},
 						idle: idleSnapshotFor(sessionID, isSubagent),
 						overrideCount,
+						thresholdCompact: effectiveSettings.thresholdCompact,
+						compactSubagents: effectiveSettings.compactSubagents,
 						subagents,
 					});
 				} catch (err) {
