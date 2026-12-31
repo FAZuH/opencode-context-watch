@@ -5,7 +5,10 @@
 Accepted. Extends [ADR-006](ADR-006-compact-continue-prompt.md),
 [ADR-007](ADR-007-compact-model-override.md), and
 [ADR-009](ADR-009-compact-subagents.md). The continuation is a hidden synthetic
-`continue` per [ADR-012](ADR-012-synthetic-continue.md).
+`continue` per [ADR-012](ADR-012-synthetic-continue.md). Amended 2026-12-31:
+the warning percent and status percentage are relative to the model's context
+window; `windowTokens` is the auto-compaction threshold override (`null` = model
+context window).
 
 ## Date
 
@@ -27,15 +30,15 @@ depend on the model choosing to call the tool.
 
 ## Decision
 
-When a session's context reaches its effective window (`windowTokens` when set,
-otherwise the model's context window), the plugin compacts the session itself
-after the current turn ends.
+When a session's context reaches its compaction threshold (`windowTokens` when
+set, otherwise the model's context window), the plugin compacts the session
+itself after the current turn ends.
 
 ### Trigger and timing
 
 - The `context` and `experimental.step` hooks and `session.step.ended` only
   observe samples and clear the per-session re-arm latch when usage drops below
-  the window. They never compact.
+  the compaction threshold. They never compact.
 - The compaction runs from the execution terminal event
   (`session.execution.succeeded`, `.failed`, or `.interrupted`), so it never
   runs mid-turn or mid-tool-call.
@@ -49,9 +52,9 @@ after the current turn ends.
 
 One per-session latch allows one compaction per crossing. The latch clears on
 `session.compaction.ended`, `session.compaction.failed`, a sample below the
-window, or session deletion, so a later crossing can compact again. A failed
-admission keeps the latch until one of those clears it, so a failing host does
-not loop.
+compaction threshold, or session deletion, so a later crossing can compact
+again. A failed admission keeps the latch until one of those clears it, so a
+failing host does not loop.
 
 ### Settings and overrides
 
@@ -61,9 +64,23 @@ not loop.
   auto-compaction; `idleCompactSubagents` remains the separate idle gate.
 - Per-session overrides apply to the owner session and its subagents through the
   existing owner resolution, read fresh at turn end.
-- The warning notice and injection stay at `warnPercent`/`warnTokens`. The
-  default message and README state that the plugin compacts automatically when
-  the context reaches the window.
+- The warning notice and injection stay at `warnPercent`/`warnTokens`, with
+  the percent band relative to the model's context window rather than
+  `windowTokens`. The default message, README, configuration, design, and domain
+  model state that the plugin compacts automatically at the compaction threshold
+  (`{compactAt}` in the message template).
+
+### Amendment 2026-12-31: split the window from the compaction threshold
+
+The original implementation reused `windowTokens` as the denominator for the
+warning percent and the status percentage as well as for auto-compaction, so a
+300,000-token override moved a 77% warning on a 1,000,000-token model to
+231,000 tokens instead of 770,000. The model context window (`limit.context`)
+now drives `warnPercent`, status `window`/`percent`, and the `{window}`
+placeholder. `windowTokens ?? modelWindow` is the compaction threshold used only
+by window auto-compaction, the latch, status/snapshot `compactAt`, and the
+`{compactAt}` placeholder. `windowTokens: null` therefore compacts at the model
+context window while warning at 77% of it.
 
 ## Alternatives Considered
 
