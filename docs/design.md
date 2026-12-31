@@ -137,9 +137,10 @@ line is only visible in a real service log.
 
 ## Threshold model: dual band, OR semantics
 
-- **Percent band** — `usage / window >= warnPercent`. Needs a known window
-  (`windowTokens`, else the setup-time model list, keyed `providerID/modelID`).
-  Unknown window disables this band. `warnPercent: null` disables it explicitly.
+- **Percent band** — `usage / window >= warnPercent`. The window is the model's
+  context window (`limit.context` in the setup-time model list, keyed
+  `providerID/modelID`), never `windowTokens`. Unknown window disables this
+  band. `warnPercent: null` disables it explicitly.
 - **Tokens band** — `usage >= warnTokens`. Absolute, window-independent.
   `warnTokens: null` disables it explicitly.
 
@@ -196,11 +197,12 @@ instead of throwing into the session loop.
 
 ### Window threshold auto-compaction
 
-When a session's context reaches its effective window (`windowTokens` when set,
-otherwise the model's context window), the plugin compacts the session itself
+When a session's context reaches its compaction threshold (`windowTokens` when
+set, otherwise the model's context window), the plugin compacts the session itself
 instead of relying on the model to call `compact_context`. The `context` and
 `experimental.step` hooks and `session.step.ended` only feed the sample and
-clear the re-arm latch when usage drops below the window; they never compact.
+clear the re-arm latch when usage drops below the compaction threshold; they never
+compact.
 The compaction runs from the execution terminal event
 (`session.execution.succeeded`, `.failed`, or `.interrupted`), after the turn
 and its tool calls have ended.
@@ -217,7 +219,8 @@ instance receives the same execution-end event. The same claim guards the
 `continue` enqueue, and `compactWithContinue` also holds a short process-wide
 admission claim across `compact` + continuation so concurrent callers cannot both
 admit. The crossing claim re-arms on `session.compaction.ended`,
-`session.compaction.failed`, when a sample drops below the window, or on session
+`session.compaction.failed`, when a sample drops below the compaction threshold,
+or on session
 deletion. A failed admission keeps the latch until one of those clears it, so a
 failing host does not loop.
 
@@ -227,7 +230,7 @@ idle auto-compaction only). Per-session overrides on the owner session apply to
 the session and its subagents through the existing owner resolution, read fresh
 at turn end. The warning notice and injection still fire at `warnPercent` and
 `warnTokens` as before; the default message and README state that the plugin
-compacts automatically at the window.
+compacts automatically at the compaction threshold.
 
 ### Subagent threshold gate (`compactSubagents`)
 
@@ -479,7 +482,10 @@ handling. Cleanup clears all timers and state.
 
 The plugin registers `src/rpc.ts` when `ctx.rpc.register` exists. `status({
 sessionID })` returns `{ ok, status }`, where `status` carries the sample
-(`tokens`, `window`, `percent`), both bands, `over`, and `compacting`.
+(`tokens`, `window`, `percent`), the compaction threshold (`compactAt`), both
+bands, `over`, and `compacting`. `window` is the model's context window and
+`percent` is relative to it; `compactAt` is `windowTokens` when set, otherwise
+the model's context window.
 `changed` fires with the same status after every completed step, when
 compaction starts, and when it ends or fails. The model window is remembered
 from the first `context` hook of the session, because `session.step.ended`
@@ -535,9 +541,10 @@ appears), sorted by `sessionID`. Each `SessionSnapshot` carries:
   non-empty), `state` (`idle | busy | retry | compacting | unknown`), and
   optional `outcome` (`succeeded | failed | interrupted` from the last
   execution end; cleared on execution start).
-- `context`: `tokens`, `window`, `percent`, `warnPercent`, `warnTokens`,
-  `over`, and `lastStepAt` — the same computation as `status`, plus the
-  step-end timestamp. `windowTokens` and other settings are read live.
+- `context`: `tokens`, `window`, `percent`, `compactAt`, `warnPercent`,
+  `warnTokens`, `over`, and `lastStepAt` — the same computation as `status`,
+  plus the step-end timestamp. `window` and `percent` use the model context
+  window; `compactAt` is the live compaction threshold.
 - `compaction`: `active` (compacting set), `startedAt`/`reason` recorded on
   `session.compaction.started`, `attemptPending` (in-flight override/attempt),
   and `pendingModel` (`{ original, compact }` from the pending override map).
@@ -607,13 +614,13 @@ session ID) and never treat `null` as reset.
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `warnPercent` | `0.77` | 0..1, or percent (`77`) if > 1. Values > 1 are divided by 100. `null` disables the band. |
+| `warnPercent` | `0.77` | 0..1, or percent (`77`) if > 1, relative to the model context window. Values > 1 are divided by 100. `null` disables the band. |
 | `warnTokens` | `150000` | Warn when the session reaches this many tokens. `null` disables the band. |
-| `windowTokens` | `null` | Override the model's context window. |
+| `windowTokens` | `null` | Auto-compaction threshold in tokens; overrides the model context window for window auto-compaction only (`null` uses the model window). Does not change `warnPercent` or the status percentage. |
 | `rearmPercent` | `5` | Re-log after this many percentage-point rise. |
 | `rearmTokens` | `5000` | Re-log after this many more tokens. |
 | `verbose` | `false` | Log every context warning to the service log. |
-| `message` | default template | Injection template; placeholders `{usage}` `{percent}` `{tokens}` `{window}` `{warnPercent}` `{warnTokens}`. |
+| `message` | default template | Injection template; placeholders `{usage}` `{percent}` `{tokens}` `{window}` `{compactAt}` `{warnPercent}` `{warnTokens}`. `{window}` is the model context window; `{compactAt}` is the compaction threshold. |
 | `sidebar` | `true` | Show the TUI sidebar section. |
 | `compactModel` | `null` | Model ref `{ providerID, id, variant? }` for manual `compact_context` and idle auto-compaction; `null` disables model switching. |
 | `idleCompactMinutes` | `"auto"` | Minutes from the last request before idle auto-compaction; `"auto"` is 90% of the model `cache.ttl`, else 4 minutes; `0` disables. |

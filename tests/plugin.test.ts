@@ -102,6 +102,7 @@ interface StatusResult {
 		tokens?: number;
 		window?: number;
 		percent?: number;
+		compactAt?: number;
 		warnPercent?: number | null;
 		warnTokens?: number | null;
 		over?: boolean;
@@ -470,20 +471,22 @@ describe("plugin setup", () => {
 		).toEqual([]);
 	});
 
-	test("windowTokens replaces the model window", async () => {
-		const windowless = await start({
-			options: { warnPercent: 0.5, windowTokens: 1_000_000 },
+	test("windowTokens is the compaction threshold, not the warning window", async () => {
+		const fake = await start({
+			options: { warnPercent: 0.5, warnTokens: null, windowTokens: 1_000_000 },
 			models: MODELS,
 		});
-		await windowless.emit(stepEnded("s1", { input: 90_000 }));
-		expect(await windowless.request({ sessionID: "s1" })).toEqual([]);
+		await fake.emit(stepEnded("s1", { input: 60_000 }));
+		const text = injectedText(await fake.request({ sessionID: "s1" }));
+		expect(text).toContain("60,000/100,000 tokens");
+		expect(text).toContain("automatic compaction at 1,000,000 tokens");
 
-		const narrow = await start({
-			options: { warnPercent: 0.5, windowTokens: 100_000 },
+		const windowless = await start({
+			options: { warnPercent: 0.5, warnTokens: null, windowTokens: 100_000 },
 			models: [],
 		});
-		await narrow.emit(stepEnded("s2", { input: 90_000 }));
-		expect(await narrow.request({ sessionID: "s2" })).toHaveLength(1);
+		await windowless.emit(stepEnded("s2", { input: 90_000 }));
+		expect(await windowless.request({ sessionID: "s2" })).toEqual([]);
 	});
 
 	test("cumulative usage events are not a context sample", async () => {
@@ -1252,6 +1255,82 @@ describe("window threshold auto-compaction", () => {
 	});
 });
 
+describe("model context window vs compaction threshold", () => {
+	const HUGE: ModelInfo[] = [
+		{ id: "huge", providerID: "acme", limit: { context: 1_000_000 } },
+	];
+	const HUGE_MODEL = { id: "huge", providerID: "acme" };
+
+	test("warns at 77% of the model window, not of windowTokens", async () => {
+		const fake = await start({
+			options: { warnPercent: 0.77, warnTokens: null, windowTokens: 300_000 },
+			models: HUGE,
+			rpc: true,
+		});
+		await fake.emit(stepEnded("s1", { input: 231_000 }));
+		expect(await fake.request({ sessionID: "s1", model: HUGE_MODEL })).toEqual(
+			[],
+		);
+		const at231 = await fake.status("s1");
+		expect(at231.status?.window).toBe(1_000_000);
+		expect(at231.status?.percent).toBeCloseTo(23.1, 5);
+		expect(at231.status?.compactAt).toBe(300_000);
+		expect(at231.status?.over).toBe(false);
+
+		await fake.emit(stepEnded("s1", { input: 770_000 }));
+		const text = injectedText(
+			await fake.request({ sessionID: "s1", model: HUGE_MODEL }),
+		);
+		expect(text).toContain("770,000/1,000,000 tokens");
+		expect(text).toContain("warning at 77% of the 1,000,000-token window");
+		expect(text).toContain("automatic compaction at 300,000 tokens");
+		const at770 = await fake.status("s1");
+		expect(at770.status?.over).toBe(true);
+	});
+
+	test("auto-compacts at windowTokens even below the model window", async () => {
+		const fake = await start({
+			options: { warnPercent: 0.77, warnTokens: null, windowTokens: 300_000 },
+			models: HUGE,
+		});
+		await fake.emit(stepEnded("s1", { input: 231_000 }));
+		await fake.request({ sessionID: "s1", model: HUGE_MODEL });
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect(fake.calls().compact).toEqual([]);
+
+		await fake.emit(stepEnded("s1", { input: 300_000 }));
+		await fake.request({ sessionID: "s1", model: HUGE_MODEL });
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect(fake.calls().compact).toEqual([{ sessionID: "s1" }]);
+	});
+
+	test("a null windowTokens compacts at the model window while warning stays 77% of it", async () => {
+		const fake = await start({
+			options: { warnPercent: 0.77, warnTokens: null },
+			models: HUGE,
+			rpc: true,
+		});
+		await fake.emit(stepEnded("s1", { input: 770_000 }));
+		const text = injectedText(
+			await fake.request({ sessionID: "s1", model: HUGE_MODEL }),
+		);
+		expect(text).toContain("770,000/1,000,000 tokens");
+		const status = await fake.status("s1");
+		expect(status.status?.window).toBe(1_000_000);
+		expect(status.status?.compactAt).toBe(1_000_000);
+		expect(status.status?.percent).toBeCloseTo(77, 5);
+		expect(status.status?.over).toBe(true);
+
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect(fake.calls().compact).toEqual([]);
+
+		await fake.emit(stepEnded("s1", { input: 1_000_000 }));
+		await fake.request({ sessionID: "s1", model: HUGE_MODEL });
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect(fake.calls().compact).toEqual([{ sessionID: "s1" }]);
+	});
+});
+
 describe("status RPC", () => {
 	const OPTIONS = {
 		warnPercent: 0.8,
@@ -1283,6 +1362,7 @@ describe("status RPC", () => {
 				tokens: 90_000,
 				window: 100_000,
 				percent: 90,
+				compactAt: 100_000,
 				warnPercent: 0.8,
 				warnTokens: 10_000_000,
 				over: true,
@@ -1377,7 +1457,7 @@ describe("settings RPC and live settings", () => {
 		expect((await fake.status("s1")).status?.warnPercent).toBe(0.6);
 	});
 
-	test("clearing windowTokens falls back to the model window in status", async () => {
+	test("windowTokens overrides only compactAt in status, not the model window", async () => {
 		const fake = await start({
 			options: { warnPercent: 0.8, windowTokens: 1_000_000 },
 			models: MODELS,
@@ -1386,14 +1466,16 @@ describe("settings RPC and live settings", () => {
 		await fake.emit(stepEnded("s1", { input: 90_000 }));
 		await fake.request({ sessionID: "s1" });
 		const before = await fake.status("s1");
-		expect(before.status?.window).toBe(1_000_000);
-		expect(before.status?.percent).toBe(9);
-		expect(before.status?.over).toBe(false);
+		expect(before.status?.window).toBe(100_000);
+		expect(before.status?.percent).toBe(90);
+		expect(before.status?.compactAt).toBe(1_000_000);
+		expect(before.status?.over).toBe(true);
 
 		expect(writeSetting("windowTokens", null)).toEqual({ ok: true });
 		const after = await fake.status("s1");
 		expect(after.status?.window).toBe(100_000);
 		expect(after.status?.percent).toBe(90);
+		expect(after.status?.compactAt).toBe(100_000);
 		expect(after.status?.over).toBe(true);
 	});
 
@@ -2135,6 +2217,7 @@ describe("snapshot RPC", () => {
 			tokens: 90_000,
 			window: 100_000,
 			percent: 90,
+			compactAt: 100_000,
 			warnPercent: 0.8,
 			warnTokens: 10_000_000,
 			over: true,

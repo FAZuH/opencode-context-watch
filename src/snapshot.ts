@@ -18,6 +18,7 @@ export interface SessionContextSnapshot {
 	tokens?: number;
 	window?: number;
 	percent?: number;
+	compactAt?: number;
 	warnPercent: number | null;
 	warnTokens: number | null;
 	over: boolean;

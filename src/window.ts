@@ -1,9 +1,12 @@
 /**
  * Window threshold auto-compaction — compact once a session's context crosses
- * its effective window, at the end of the current turn.
+ * its compaction threshold, at the end of the current turn.
  *
- * Samples only arm/clear the per-session latch; the compaction itself runs on
- * the execution terminal event, never during a step or tool call.
+ * The compaction threshold is `windowTokens` when set, otherwise the model's
+ * context window. It is separate from the model context window the warning
+ * percent and status percentage use. Samples only arm/clear the per-session
+ * latch; the compaction itself runs on the execution terminal event, never
+ * during a step or tool call.
  */
 
 import {
@@ -17,6 +20,15 @@ import type { PluginContext } from "./types";
 
 const PREFIX = "[context-watch]";
 
+/** `windowTokens` overrides the model context window for auto-compaction only. */
+export function compactionThreshold(
+	windowTokens: number | null | undefined,
+	modelWindow: number | undefined,
+): number | undefined {
+	if (typeof windowTokens === "number" && windowTokens > 0) return windowTokens;
+	return modelWindow;
+}
+
 interface WindowMember {
 	stopped: boolean;
 	ctx: PluginContext;
@@ -24,7 +36,7 @@ interface WindowMember {
 	pending: Map<string, PendingOverride>;
 	compactAttempting: Set<string>;
 	getTokens: (sessionID: string) => number | undefined;
-	getWindow: (
+	getCompactionThreshold: (
 		sessionID: string,
 		settings: ContextWatchSettings,
 	) => Promise<number | undefined>;
@@ -43,11 +55,13 @@ function noteSample(
 	member: WindowMember,
 	sessionID: string,
 	tokens: number | undefined,
-	window: number | undefined,
+	threshold: number | undefined,
 ): void {
 	if (member.stopped || !sessionID) return;
-	if (!usableTokens(tokens) || !usableTokens(window) || !(window > 0)) return;
-	if (tokens < window) {
+	if (!usableTokens(tokens) || !usableTokens(threshold) || !(threshold > 0)) {
+		return;
+	}
+	if (tokens < threshold) {
 		releaseWindowCrossing(sessionID);
 		member.owned.delete(sessionID);
 	}
@@ -60,12 +74,12 @@ async function onExecutionEnded(
 	if (member.stopped || !sessionID) return false;
 	const settings = await member.getSettings(sessionID);
 	const tokens = member.getTokens(sessionID);
-	const window = await member.getWindow(sessionID, settings);
+	const threshold = await member.getCompactionThreshold(sessionID, settings);
 	if (member.stopped) return false;
-	if (!usableTokens(tokens) || !usableTokens(window) || !(window > 0)) {
+	if (!usableTokens(tokens) || !usableTokens(threshold) || !(threshold > 0)) {
 		return false;
 	}
-	if (tokens < window) {
+	if (tokens < threshold) {
 		releaseWindowCrossing(sessionID);
 		member.owned.delete(sessionID);
 		return false;
@@ -140,7 +154,7 @@ export interface WindowAutoCompactOptions {
 	pending: Map<string, PendingOverride>;
 	compactAttempting: Set<string>;
 	getTokens: (sessionID: string) => number | undefined;
-	getWindow: (
+	getCompactionThreshold: (
 		sessionID: string,
 		settings: ContextWatchSettings,
 	) => Promise<number | undefined>;
@@ -149,14 +163,14 @@ export interface WindowAutoCompactOptions {
 }
 
 export interface WindowAutoCompact {
-	/** Clear the latch when a sample drops below the effective window. */
+	/** Clear the latch when a sample drops below the compaction threshold. */
 	noteSample(
 		sessionID: string,
 		tokens: number | undefined,
-		window: number | undefined,
+		threshold: number | undefined,
 	): void;
 	hasTriggered(sessionID: string): boolean;
-	/** Compact once at a turn end when usage is at or above the window. */
+	/** Compact once at a turn end when usage is at or above the threshold. */
 	onExecutionEnded(sessionID: string): Promise<boolean>;
 	onCompactionEnded(sessionID: string): void;
 	onDeleted(sessionID: string): void;
@@ -173,7 +187,7 @@ export function startWindowAutoCompact(
 		pending: options.pending,
 		compactAttempting: options.compactAttempting,
 		getTokens: options.getTokens,
-		getWindow: options.getWindow,
+		getCompactionThreshold: options.getCompactionThreshold,
 		getSettings: options.getSettings,
 		isSubagent: options.isSubagent,
 		owner: {},
@@ -186,8 +200,8 @@ export function startWindowAutoCompact(
 		member.owned.delete(sessionID);
 	};
 	return {
-		noteSample: (sessionID, tokens, window) =>
-			noteSample(member, sessionID, tokens, window),
+		noteSample: (sessionID, tokens, threshold) =>
+			noteSample(member, sessionID, tokens, threshold),
 		hasTriggered: (sessionID) => hasWindowCrossing(sessionID),
 		onExecutionEnded: (sessionID) => onExecutionEnded(member, sessionID),
 		onCompactionEnded: (sessionID) => {
