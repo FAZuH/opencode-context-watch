@@ -108,6 +108,7 @@ const CONTEXT_SNAPSHOT_SCHEMA = {
 		tokens: { type: "number" },
 		window: { type: "number" },
 		percent: { type: "number" },
+		compactAt: { type: "number" },
 		warnPercent: { type: ["number", "null"] },
 		warnTokens: { type: ["number", "null"] },
 		over: { type: "boolean" },

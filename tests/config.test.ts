@@ -176,10 +176,10 @@ describe("resolveOptions", () => {
 			"2. Call the compact_context tool to compact now and continue.",
 		);
 		expect(DEFAULTS.message).toContain(
-			"the plugin compacts this session itself after the current turn ends, at the window",
+			"the plugin compacts this session itself after the current turn ends, at the compaction threshold",
 		);
 		expect(DEFAULTS.message).toContain(
-			"warning at {warnPercent}% of the {window}-token window or {warnTokens} tokens; automatic compaction at {window} tokens",
+			"warning at {warnPercent}% of the {window}-token window or {warnTokens} tokens; automatic compaction at {compactAt} tokens",
 		);
 		expect(DEFAULTS.message).not.toMatch(/continuation message/i);
 		expect(DEFAULTS.message).not.toContain("opencode api");

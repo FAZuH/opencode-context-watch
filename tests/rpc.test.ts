@@ -95,6 +95,9 @@ describe("RPC contract", () => {
 		expect(item.properties.idle.properties.reason).toEqual({
 			type: "string",
 		});
+		expect(item.properties.context.properties.compactAt).toEqual({
+			type: "number",
+		});
 		expect(item.properties.context.required).toEqual([
 			"warnPercent",
 			"warnTokens",

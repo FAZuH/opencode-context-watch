@@ -43,9 +43,9 @@ export const DEFAULTS: Required<ContextWatchOptions> = {
 	rearmTokens: 5_000,
 	verbose: false,
 	message: `[context-watch] Context is {usage}.
-Limits set for this session: warning at {warnPercent}% of the {window}-token window or {warnTokens} tokens; automatic compaction at {window} tokens.
+Limits set for this session: warning at {warnPercent}% of the {window}-token window or {warnTokens} tokens; automatic compaction at {compactAt} tokens.
 1. Persist only what your workflow requires: scratch space, memory, or task notes.
-2. Call the compact_context tool to compact now and continue. If you do not, the plugin compacts this session itself after the current turn ends, at the window.`,
+2. Call the compact_context tool to compact now and continue. If you do not, the plugin compacts this session itself after the current turn ends, at the compaction threshold.`,
 	compactModel: null,
 	idleCompactMinutes: "auto",
 	idleCompactMinTokens: 200_000,

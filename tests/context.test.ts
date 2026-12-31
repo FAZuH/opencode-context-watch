@@ -172,6 +172,26 @@ describe("renderMessage", () => {
 			renderMessage("at {usage}", undefined, 300_000, undefined, 0.77, 150_000),
 		).toBe("at 300,000 tokens");
 	});
+
+	test("renders {window} as the model window and {compactAt} separately", () => {
+		expect(
+			renderMessage(
+				"{window}/{compactAt}",
+				23.1,
+				231_000,
+				1_000_000,
+				0.77,
+				null,
+				300_000,
+			),
+		).toBe("1,000,000/300,000");
+	});
+
+	test("renders {compactAt} as the window when no override is given", () => {
+		expect(
+			renderMessage("{window}/{compactAt}", 90, 90_000, 100_000, 0.8, null),
+		).toBe("100,000/100,000");
+	});
 });
 
 describe("warningNotice", () => {

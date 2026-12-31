@@ -109,7 +109,9 @@ export function usagePhrase(
 
 /**
  * Render the warning template, substituting `{usage}`, `{percent}`, `{tokens}`,
- * `{window}`, `{warnPercent}` and `{warnTokens}`. `{usage}` carries the whole
+ * `{window}`, `{compactAt}`, `{warnPercent}` and `{warnTokens}`. `{window}` is
+ * the model context window; `{compactAt}` is the auto-compaction threshold
+ * (`windowTokens`, else the model context window). `{usage}` carries the whole
  * size phrase: percent plus both counts when the window is known, tokens alone
  * when it is not. `{warnPercent}` and `{warnTokens}` render `off` when that
  * warning band is disabled.
@@ -121,12 +123,14 @@ export function renderMessage(
 	window: number | undefined,
 	warnPercent: number | null,
 	warnTokens: number | null,
+	compactAt: number | undefined = window,
 ): string {
 	return template
 		.replaceAll("{usage}", usagePhrase(pct, tokens, window))
 		.replaceAll("{percent}", String(Math.round(pct ?? 0)))
 		.replaceAll("{tokens}", tokens.toLocaleString())
 		.replaceAll("{window}", window?.toLocaleString() ?? "unknown")
+		.replaceAll("{compactAt}", compactAt?.toLocaleString() ?? "unknown")
 		.replaceAll(
 			"{warnPercent}",
 			warnPercent === null ? "off" : String(Math.round(warnPercent * 100)),
@@ -154,10 +158,19 @@ export function warningNotice(
 	window: number | undefined,
 	warnPercent: number | null,
 	warnTokens: number | null,
+	compactAt: number | undefined = window,
 ): WarningNotice {
 	return {
 		description: `Context ${usagePhrase(pct, tokens, window)}`,
-		text: renderMessage(template, pct, tokens, window, warnPercent, warnTokens),
+		text: renderMessage(
+			template,
+			pct,
+			tokens,
+			window,
+			warnPercent,
+			warnTokens,
+			compactAt,
+		),
 	};
 }
 

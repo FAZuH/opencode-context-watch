@@ -59,7 +59,7 @@ import type {
 	StepEndedData,
 	StepTokens,
 } from "./types";
-import { startWindowAutoCompact } from "./window";
+import { compactionThreshold, startWindowAutoCompact } from "./window";
 
 const PREFIX = "[context-watch]";
 
@@ -159,14 +159,16 @@ export default {
 			pending: pendingOverrides,
 			compactAttempting,
 			getTokens: (sessionID) => usageTotal(usage.get(sessionID)),
-			getWindow: (sessionID, settings) => windowOf(sessionID, settings),
+			getCompactionThreshold: (sessionID, settings) =>
+				compactionThresholdOf(sessionID, settings),
 			getSettings: (sessionID) => effectiveSettingsFor(sessionID),
 			isSubagent: (sessionID) => subagents.isSubagent(sessionID),
 		});
 
 		const statusOf = async (sessionID: string) => {
 			const settings = await effectiveSettingsFor(sessionID);
-			const window = await windowOf(sessionID, settings);
+			const window = await modelWindowOf(sessionID);
+			const compactAt = compactionThreshold(settings.windowTokens, window);
 			const bands = settings.thresholdCompact
 				? settings
 				: { ...settings, warnPercent: null, warnTokens: null };
@@ -176,6 +178,7 @@ export default {
 				window,
 				bands,
 				compacting.has(sessionID),
+				compactAt,
 			);
 		};
 
@@ -208,6 +211,9 @@ export default {
 			...(status.tokens !== undefined ? { tokens: status.tokens } : {}),
 			...(status.window !== undefined ? { window: status.window } : {}),
 			...(status.percent !== undefined ? { percent: status.percent } : {}),
+			...(status.compactAt !== undefined
+				? { compactAt: status.compactAt }
+				: {}),
 			warnPercent: status.warnPercent,
 			warnTokens: status.warnTokens,
 			over: status.over,
@@ -496,20 +502,13 @@ export default {
 		};
 
 		/**
-		 * The model window for a session. The hook is the cheap source, but a
-		 * service can answer the RPC from another project instance, so fall
-		 * back to the session's own model record.
+		 * The model context window for a session, never `windowTokens`. The hook
+		 * is the cheap source, but a service can answer the RPC from another
+		 * project instance, so fall back to the session's own model record.
 		 */
-		const windowOf = async (
+		const modelWindowOf = async (
 			sessionID: string,
-			settings: ContextWatchSettings,
-		) => {
-			if (
-				typeof settings.windowTokens === "number" &&
-				settings.windowTokens > 0
-			) {
-				return settings.windowTokens;
-			}
+		): Promise<number | undefined> => {
 			const remembered = lastWindow.get(sessionID);
 			if (remembered !== undefined) return remembered;
 			if (typeof ctx.session.get !== "function") return undefined;
@@ -529,6 +528,15 @@ export default {
 				return undefined;
 			}
 		};
+
+		const compactionThresholdOf = async (
+			sessionID: string,
+			settings: ContextWatchSettings,
+		): Promise<number | undefined> =>
+			compactionThreshold(
+				settings.windowTokens,
+				await modelWindowOf(sessionID),
+			);
 
 		const emitOverridesChanged = async (sessionID: string) => {
 			if (!rpc) return;
@@ -869,11 +877,14 @@ export default {
 					lastStepAt.set(step.sessionID, Date.now());
 					if (windowCompact.hasTriggered(step.sessionID)) {
 						const settings = await effectiveSettingsFor(step.sessionID);
-						const window = await windowOf(step.sessionID, settings);
+						const threshold = await compactionThresholdOf(
+							step.sessionID,
+							settings,
+						);
 						windowCompact.noteSample(
 							step.sessionID,
 							usageTotal(step.tokens),
-							window,
+							threshold,
 						);
 					}
 					await publish(step.sessionID);
@@ -921,8 +932,12 @@ export default {
 							if (compacting.has(event.sessionID)) return;
 							if (subagent) return;
 						}
-						const window = await windowOf(event.sessionID, settings);
-						windowCompact.noteSample(event.sessionID, tokens, window);
+						const window = await modelWindowOf(event.sessionID);
+						const compactAt = compactionThreshold(
+							settings.windowTokens,
+							window,
+						);
+						windowCompact.noteSample(event.sessionID, tokens, compactAt);
 						const result = assess(
 							settings,
 							tokens,
@@ -937,6 +952,7 @@ export default {
 							window,
 							settings.warnPercent,
 							settings.warnTokens,
+							compactAt,
 						);
 						event.messages.push({
 							text: notice.text,
@@ -964,13 +980,16 @@ export default {
 				const modelWindow = windows.get(
 					windowKey(event.model.providerID, event.model.id),
 				);
-				const window = settings.windowTokens ?? modelWindow;
+				const compactAt = compactionThreshold(
+					settings.windowTokens,
+					modelWindow,
+				);
 				if (modelWindow !== undefined && modelWindow > 0) {
 					lastWindow.set(event.sessionID, modelWindow);
 				}
 				const tokens = usageTotal(usage.get(event.sessionID));
 				if (tokens === undefined) return;
-				windowCompact.noteSample(event.sessionID, tokens, window);
+				windowCompact.noteSample(event.sessionID, tokens, compactAt);
 				if (!settings.thresholdCompact) return;
 				if (!settings.compactSubagents) {
 					const subagent = await subagents.isSubagent(event.sessionID);
@@ -980,7 +999,7 @@ export default {
 				const result = assess(
 					settings,
 					tokens,
-					window,
+					modelWindow,
 					lastWarned.get(event.sessionID),
 				);
 				if (!result.shouldInject) return;
@@ -988,7 +1007,7 @@ export default {
 					lastWarned.set(event.sessionID, result.next);
 					if (settings.verbose) {
 						console.log(
-							`${PREFIX} ${event.sessionID} at ${usagePhrase(result.pct, tokens, window)}`,
+							`${PREFIX} ${event.sessionID} at ${usagePhrase(result.pct, tokens, modelWindow)}`,
 						);
 					}
 				}
@@ -1000,9 +1019,10 @@ export default {
 							settings.message,
 							result.pct,
 							tokens,
-							window,
+							modelWindow,
 							settings.warnPercent,
 							settings.warnTokens,
+							compactAt,
 						),
 					),
 				);
