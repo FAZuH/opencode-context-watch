@@ -14,7 +14,6 @@ import { join } from "node:path";
 import {
 	IDLE_COMPACT_MIN_TOKENS,
 	isSessionArchived,
-	isSessionBusy,
 	sessionIdleTimestamp,
 	sessionTokenTotal,
 } from "../src/idle";
@@ -101,9 +100,14 @@ const sessionEvent = (
 	extra: Record<string, unknown> = {},
 ): PluginEvent => ({ type, data: { sessionID, ...extra } });
 
-const stepEnded = (sessionID: string, tokens: unknown): PluginEvent => ({
+const stepEnded = (
+	sessionID: string,
+	tokens: unknown,
+	created?: number,
+): PluginEvent => ({
 	type: "session.step.ended",
 	data: { sessionID, tokens },
+	...(created === undefined ? {} : { created }),
 });
 
 const highTokens = (over: Partial<StepTokens> = {}): StepTokens => ({
@@ -450,17 +454,8 @@ describe("idle token and time helpers", () => {
 		).toBe(10);
 	});
 
-	test("live epoch-millisecond busy, idle, and archived semantics", () => {
+	test("live epoch-millisecond idle and archived semantics", () => {
 		const info = (time: SessionInfo["time"]): SessionInfo => ({ time });
-		expect(isSessionBusy(info({ idle: 2_000, busy: 1_000 }))).toBe(false);
-		expect(isSessionBusy(info({ idle: 1_000, busy: 2_000 }))).toBe(true);
-		expect(isSessionBusy(info({ busy: 2_000 }))).toBe(true);
-		expect(isSessionBusy(info({ busy: 0 }))).toBe(false);
-		expect(isSessionBusy(info({ busy: false }))).toBe(false);
-		expect(isSessionBusy(info({ idle: 9_999, busy: true }))).toBe(true);
-		expect(isSessionBusy(info({ idle: 2_000, busy: "false" }))).toBe(false);
-		expect(isSessionBusy(info({ idle: 2_000, busy: "1000" }))).toBe(false);
-		expect(isSessionBusy(info({ busy: "1700000000000" }))).toBe(true);
 		expect(isSessionArchived(info({ archived: true }))).toBe(true);
 		expect(isSessionArchived(info({ archived: 0 }))).toBe(false);
 		expect(isSessionArchived(info({ archived: 1_700_000_000_000 }))).toBe(true);
@@ -826,6 +821,19 @@ describe("idle auto-compaction", () => {
 		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
 		expect(fake.calls.synthetic).toEqual([]);
 		expect(fake.calls.prompt).toEqual([]);
+	});
+
+	test("a step boundary anchors to the step's request after a later request resets the latest one", async () => {
+		const fake = await start({
+			options: { idleCompactMinutes: 4 },
+			sessions: [withRecord("s1")],
+		});
+		await fake.context("s1");
+		await fake.advance(4.2 * MINUTE);
+		await fake.context("s1");
+		await fake.emit(stepEnded("s1", highTokens(), BASE + 4.1 * MINUTE));
+		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
+		expect(fake.calls.synthetic).toEqual([]);
 	});
 
 	test("a step before the idle timeout keeps the turn-end timer", async () => {
