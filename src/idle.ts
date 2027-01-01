@@ -8,7 +8,7 @@
  * cache lifetime starts. A due timeout is also checked at each step boundary
  * while a turn is still running, so a long execution can compact mid-turn at
  * a safe boundary. Timers are never persisted or rebuilt from history:
- * reload/cleanup drops them, and only a later turn end re-arms compaction.
+ * reload/cleanup drops them, and only a later turn end arms a timer.
  */
 
 import {
@@ -197,16 +197,6 @@ export function sessionIdleTimestamp(
 	session: SessionInfo | undefined,
 ): number | undefined {
 	return parseTimestamp(session?.time?.idle);
-}
-
-export function isSessionBusy(session: SessionInfo | undefined): boolean {
-	const rawBusy = session?.time?.busy;
-	if (typeof rawBusy === "boolean") return rawBusy;
-	const busy = parseTimestamp(rawBusy);
-	const idle = sessionIdleTimestamp(session);
-	if (busy !== undefined && idle !== undefined) return busy > idle;
-	if (busy !== undefined) return busy !== 0;
-	return truthyFlag(rawBusy);
 }
 
 export function isSessionArchived(session: SessionInfo | undefined): boolean {
@@ -770,8 +760,8 @@ async function onExecutionEnded(
 	}
 	const now = Date.now();
 	const due = sent + timing.intervalMs;
-	// Like warming: a turn still running when due is acted on as soon as it
-	// ends, unless it outlasted the cache.
+	// A turn still running when due is acted on at the next step boundary, or
+	// as soon as it ends, unless it outlasted the cache.
 	if (now >= due && now >= sent + timing.lifetimeMs) return;
 	armTimer(member, sessionID, due, sent, timing.intervalMs / 60_000);
 }
