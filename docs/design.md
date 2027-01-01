@@ -408,7 +408,7 @@ separate from the normal threshold gate `compactSubagents`.
 Timers are memory-only. No startup/reload sweep, no `session.list` call, no
 persisted watermarks or `ctx.storage` use, and no historical session is
 scheduled: restart/reload/cleanup drops timers, and only a later turn end arms
-again. The plugin keeps a per-session idle context size from
+a timer again. The plugin keeps a per-session idle context size from
 `session.step.ended` as `input + output + cache.read + cache.write` (reasoning
 excluded; missing or malformed buckets read as zero) and ignores
 `session.step.ended` while that session is compacting. `session.idle` and
@@ -645,7 +645,7 @@ session ID) and never treat `null` as reset.
 | `sidebar` | `true` | Show the TUI sidebar section. |
 | `compactModel` | `null` | Model ref `{ providerID, id, variant? }` for manual `compact_context` and idle auto-compaction; `null` disables model switching. |
 | `idleCompactMinutes` | `"auto"` | Minutes from the last request before idle auto-compaction; `"auto"` is 90% of the model `cache.ttl`, else 4 minutes; `0` disables. |
-| `idleCompactMinTokens` | `200000` | Minimum context tokens required at turn end and at fire; `0` removes the floor. |
+| `idleCompactMinTokens` | `200000` | Minimum context tokens required at turn end, at a step boundary, and at fire; `0` removes the floor. |
 | `idleCompactByModel` | `{}` | Map `"providerID/id"` to minutes overriding the default; `0` disables that model. Keys are trimmed and split on the first `/`. |
 | `idleCompactSubagents` | `false` | Allow idle auto-compaction of subagent sessions (`parentID` non-empty). |
 | `compactSubagents` | `false` | Allow threshold warnings, `compact_context`, and window auto-compaction for subagent sessions; separate from idle auto-compaction. Host auto-compaction is outside plugin control. |
