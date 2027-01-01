@@ -2,7 +2,10 @@
 
 ## Status
 
-Accepted. Amends [ADR-008](ADR-008-idle-auto-compact.md).
+Accepted. Amends [ADR-008](ADR-008-idle-auto-compact.md). Amended 2027-01-01:
+a turn still running at the deadline compacts at the next safe step boundary
+instead of waiting for the turn to end; the timer is still armed at turn end
+(see [ADR-008](ADR-008-idle-auto-compact.md)).
 
 ## Date
 
@@ -29,12 +32,13 @@ Take warming's timing rules:
   `cache.ttl`, else 4 minutes. A number wins over it.
 - The cache lifetime is `cache.ttl`, else the larger of 5 minutes and the
   interval.
-- A turn still running at the deadline is compacted when it ends, unless the
-  cache lifetime has passed.
+- A turn still running at the deadline is compacted at the next safe step
+  boundary, unless the cache lifetime has passed.
 
-Compaction cannot run during a turn, so the timer is armed at the turn end with
-the time left, rather than armed at the request and held behind a per-request
-guard as warming does.
+Compaction is admitted at a safe step boundary, not inside a model request or
+tool call, so the timer is still armed at the turn end with the time left,
+rather than armed at the request and held behind a per-request guard as warming
+does. While a turn runs, each `session.step.ended` checks the same due.
 
 Not taken: warming's `duration` window and its cache-miss stop, which limit
 repeated pings. Compaction runs once.

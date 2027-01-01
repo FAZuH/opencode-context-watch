@@ -1,4 +1,4 @@
-# ADR-011: Window threshold auto-compaction at turn end
+# ADR-011: Window threshold auto-compaction at the step boundary
 
 ## Status
 
@@ -8,7 +8,9 @@ Accepted. Extends [ADR-006](ADR-006-compact-continue-prompt.md),
 `continue` per [ADR-012](ADR-012-synthetic-continue.md). Amended 2026-12-31:
 the warning percent and status percentage are relative to the model's context
 window; `windowTokens` is the auto-compaction threshold override (`null` = model
-context window).
+context window). Amended 2027-01-01: compaction moves from turn end to the first
+safe in-turn boundary after the step sample crosses the threshold; the execution
+terminal event remains the fallback.
 
 ## Date
 
@@ -28,25 +30,51 @@ a `continue` steer prompt, including the `compactModel` switch, pending override
 and restore lifecycle. The missing piece was an automatic trigger that does not
 depend on the model choosing to call the tool.
 
+Waiting for the turn to end was not enough: a session stayed above a
+300,000-token threshold for 86 consecutive steps inside one execution and
+compacted only after the agent called `compact_context` itself. The execution
+terminal event fires only when the whole multi-step execution ends, so a long
+tool loop above the threshold never triggered the plugin.
+
 ## Decision
 
 When a session's context reaches its compaction threshold (`windowTokens` when
 set, otherwise the model's context window), the plugin compacts the session
-itself after the current turn ends.
+itself at the first safe boundary after the step sample crosses the threshold,
+without waiting for the turn to end or for the model to call the tool.
 
 ### Trigger and timing
 
-- The `context` and `experimental.step` hooks and `session.step.ended` only
-  observe samples and clear the per-session re-arm latch when usage drops below
-  the compaction threshold. They never compact.
-- The compaction runs from the execution terminal event
-  (`session.execution.succeeded`, `.failed`, or `.interrupted`), so it never
-  runs mid-turn or mid-tool-call.
+- The `context` and `experimental.step` hooks only observe samples and clear the
+  per-session re-arm latch when usage drops below the compaction threshold. They
+  never compact.
+- `session.step.ended` feeds the usage sample and then checks the threshold. At
+  or above the threshold it admits a compaction through the shared path. The
+  host queues the admission and runs the compaction at the next step boundary
+  between model steps; the execution stays active and the hidden `continue`
+  resumes it.
+- The step-boundary check uses `windowTokens` when set, otherwise the model
+  context window cached from the latest request hook. The execution terminal
+  event (`session.execution.succeeded`, `.failed`, or `.interrupted`) stays as
+  the fallback when the step boundary could not decide, and may resolve the
+  model window through `session.get`.
+- Both triggers share the same gate: usage at or above the threshold, effective
+  settings, process-wide crossing latch, and in-flight checks. The plugin never
+  compacts inside a model request or tool call.
 - It reuses the existing compaction path: `session.compact`, the `continue`
   steer prompt, and the `compactModel` override with its pending override and
   `session.compaction.ended`/`.failed` restore handling.
 - It does not start while the session is compacting, holding a pending override,
   or already attempting a compaction.
+
+### Host probe
+
+Probed with the `verify-context-watch` harness on OpenCode 2.7.0 (2027-01-01):
+calling `session.compact` and `session.synthetic` from the `session.step.ended`
+handler while an execution is active queues both in the inbox. The host runs the
+compaction between steps, the same execution remains active, and one hidden
+`continue` follows. The `window-compact-long-turn` scenario fails on the
+turn-end-only build and passes with this change.
 
 ### Re-arm
 
@@ -63,7 +91,7 @@ failing host does not loop.
 - For subagent sessions, effective `compactSubagents` gates window
   auto-compaction; `idleCompactSubagents` remains the separate idle gate.
 - Per-session overrides apply to the owner session and its subagents through the
-  existing owner resolution, read fresh at turn end.
+  existing owner resolution, read fresh at the step boundary and turn end.
 - The warning notice and injection stay at `warnPercent`/`warnTokens`, with
   the percent band relative to the model's context window rather than
   `windowTokens`. The default message, README, configuration, design, and domain
@@ -88,10 +116,17 @@ context window while warning at 77% of it.
 
 Rejected: the incident showed a reused subagent ignoring repeated notices.
 
-### Compact immediately on the crossing in a hook or step event
+### Compact inside a hook or the step event
 
-Rejected: a hook or `session.step.ended` can run mid-turn or mid-tool-call;
-compaction must wait for the turn to end.
+Rejected: a hook runs before or during a model request, so it cannot stop the
+request it is preparing. The `session.step.ended` event is the boundary after the
+step; the host still runs the admitted compaction between steps, never inside a
+model request or tool call.
+
+### Compact only at turn end
+
+Rejected: a long multi-step execution can stay above the threshold for many
+steps and never reach a turn end. Turn end remains only the fallback.
 
 ### Reuse the idle timer
 
@@ -106,15 +141,17 @@ Rejected: `thresholdCompact` already owns threshold compaction, and
 ### Trigger on `session.idle`
 
 Rejected: an idle transition says nothing about the current context size or
-that a turn just ended; the execution terminal event is the turn-end signal.
+that a turn just ended; the step sample and execution terminal events carry the
+context and turn-end signals.
 
 ## Consequences
 
 - A session that reaches its window is compacted without depending on the
-  model calling `compact_context`, and continues after the summary.
-- The compaction waits for turn end, runs at most once per crossing, and
-  respects `thresholdCompact`, `compactSubagents`, `compactModel`, and
-  per-session owner overrides.
+  model calling `compact_context`, including during a long multi-step execution;
+  the same execution continues after the summary.
+- The compaction runs at the next step boundary, with turn end as the fallback,
+  at most once per crossing, and respects `thresholdCompact`,
+  `compactSubagents`, `compactModel`, and per-session owner overrides.
 - Idle auto-compaction and its no-`continue` behavior are unchanged.
 - The default warning message, README, configuration, design, and domain model
   describe the automatic window compaction.

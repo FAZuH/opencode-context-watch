@@ -22,6 +22,8 @@ export interface StepEndedData {
 export interface PluginEvent {
 	type: string;
 	data?: unknown;
+	/** Host record time (epoch ms); live-probed on 2.7.0. */
+	created?: number;
 }
 
 export interface ModelInfo {
@@ -40,8 +42,6 @@ export interface ModelRef {
 export interface SessionTime {
 	/** Epoch milliseconds of the last idle transition (live probe 2026-12-18). */
 	idle?: number | string;
-	/** Epoch milliseconds; numeric busy > idle means busy, with no idle it means busy. Boolean compatibility is kept for old hosts. */
-	busy?: boolean | number | string;
 	archived?: boolean | number | string;
 }
 

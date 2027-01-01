@@ -1,12 +1,13 @@
 /**
  * Window threshold auto-compaction — compact once a session's context crosses
- * its compaction threshold, at the end of the current turn.
+ * its compaction threshold, at the next safe boundary after the step sample.
  *
  * The compaction threshold is `windowTokens` when set, otherwise the model's
  * context window. It is separate from the model context window the warning
- * percent and status percentage use. Samples only arm/clear the per-session
- * latch; the compaction itself runs on the execution terminal event, never
- * during a step or tool call.
+ * percent and status percentage use. A step sample triggers the check at the
+ * step boundary; the execution terminal event is the fallback when a step
+ * boundary could not decide. The host admits the compaction at its next step
+ * boundary, never inside a model request or tool call.
  */
 
 import {
@@ -40,6 +41,10 @@ interface WindowMember {
 		sessionID: string,
 		settings: ContextWatchSettings,
 	) => Promise<number | undefined>;
+	getStepCompactionThreshold?: (
+		sessionID: string,
+		settings: ContextWatchSettings,
+	) => number | undefined;
 	getSettings: (sessionID: string) => Promise<ContextWatchSettings>;
 	isSubagent: (sessionID: string) => Promise<boolean>;
 	owner: object;
@@ -67,14 +72,18 @@ function noteSample(
 	}
 }
 
-async function onExecutionEnded(
+async function compactAtThreshold(
 	member: WindowMember,
 	sessionID: string,
+	atStep: boolean,
 ): Promise<boolean> {
 	if (member.stopped || !sessionID) return false;
 	const settings = await member.getSettings(sessionID);
 	const tokens = member.getTokens(sessionID);
-	const threshold = await member.getCompactionThreshold(sessionID, settings);
+	const threshold =
+		atStep && member.getStepCompactionThreshold
+			? member.getStepCompactionThreshold(sessionID, settings)
+			: await member.getCompactionThreshold(sessionID, settings);
 	if (member.stopped) return false;
 	if (!usableTokens(tokens) || !usableTokens(threshold) || !(threshold > 0)) {
 		return false;
@@ -158,6 +167,10 @@ export interface WindowAutoCompactOptions {
 		sessionID: string,
 		settings: ContextWatchSettings,
 	) => Promise<number | undefined>;
+	getStepCompactionThreshold?: (
+		sessionID: string,
+		settings: ContextWatchSettings,
+	) => number | undefined;
 	getSettings: (sessionID: string) => Promise<ContextWatchSettings>;
 	isSubagent: (sessionID: string) => Promise<boolean>;
 }
@@ -170,7 +183,9 @@ export interface WindowAutoCompact {
 		threshold: number | undefined,
 	): void;
 	hasTriggered(sessionID: string): boolean;
-	/** Compact once at a turn end when usage is at or above the threshold. */
+	/** Compact once at a step boundary when usage is at or above the threshold. */
+	onStepEnded(sessionID: string): Promise<boolean>;
+	/** Fallback: compact once at a turn end when usage is at or above the threshold. */
 	onExecutionEnded(sessionID: string): Promise<boolean>;
 	onCompactionEnded(sessionID: string): void;
 	onDeleted(sessionID: string): void;
@@ -188,6 +203,7 @@ export function startWindowAutoCompact(
 		compactAttempting: options.compactAttempting,
 		getTokens: options.getTokens,
 		getCompactionThreshold: options.getCompactionThreshold,
+		getStepCompactionThreshold: options.getStepCompactionThreshold,
 		getSettings: options.getSettings,
 		isSubagent: options.isSubagent,
 		owner: {},
@@ -203,7 +219,9 @@ export function startWindowAutoCompact(
 		noteSample: (sessionID, tokens, threshold) =>
 			noteSample(member, sessionID, tokens, threshold),
 		hasTriggered: (sessionID) => hasWindowCrossing(sessionID),
-		onExecutionEnded: (sessionID) => onExecutionEnded(member, sessionID),
+		onStepEnded: (sessionID) => compactAtThreshold(member, sessionID, true),
+		onExecutionEnded: (sessionID) =>
+			compactAtThreshold(member, sessionID, false),
 		onCompactionEnded: (sessionID) => {
 			if (!member.stopped) {
 				releaseWindowCrossing(sessionID);

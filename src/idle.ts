@@ -5,8 +5,10 @@
  * in-memory timer when a turn ends above the minimum-token threshold. The
  * timer follows OpenCode's session warming (`plugin/warming.ts`): it counts
  * from when the latest model request was sent, since that is when the prompt
- * cache lifetime starts. Timers are never persisted or rebuilt from history:
- * reload/cleanup drops them, and only a later turn end re-arms compaction.
+ * cache lifetime starts. A due timeout is also checked at each step boundary
+ * while a turn is still running, so a long execution can compact mid-turn at
+ * a safe boundary. Timers are never persisted or rebuilt from history:
+ * reload/cleanup drops them, and only a later turn end arms a timer.
  */
 
 import {
@@ -82,10 +84,15 @@ interface IdleMember {
 	timers: Map<string, IdleTimer>;
 	/** When each session's latest model request was sent. */
 	sent: Map<string, number>;
+	/** Recent request times per session, newest last. */
+	requests: Map<string, number[]>;
+	/** The request time of each session's last completed step. */
+	stepSent: Map<string, number>;
 	/** Subagents skipped at turn end only by the subagent gate. */
 	deferredSubagents: Set<string>;
 	firing: Set<string>;
 	epochs: Map<string, number>;
+	midTurnBlocked: Set<string>;
 	warnedCompactUnsupported: boolean;
 	warnedOverrideUnsupported: boolean;
 	onChange?: (sessionID: string, status: IdleStatus) => void;
@@ -192,28 +199,12 @@ export function sessionIdleTimestamp(
 	return parseTimestamp(session?.time?.idle);
 }
 
-export function isSessionBusy(session: SessionInfo | undefined): boolean {
-	const rawBusy = session?.time?.busy;
-	if (typeof rawBusy === "boolean") return rawBusy;
-	const busy = parseTimestamp(rawBusy);
-	const idle = sessionIdleTimestamp(session);
-	if (busy !== undefined && idle !== undefined) return busy > idle;
-	if (busy !== undefined) return busy !== 0;
-	return truthyFlag(rawBusy);
-}
-
 export function isSessionArchived(session: SessionInfo | undefined): boolean {
 	const rawArchived = session?.time?.archived;
 	if (typeof rawArchived === "boolean") return rawArchived;
 	const archived = parseTimestamp(rawArchived);
 	if (archived !== undefined) return archived !== 0;
 	return truthyFlag(rawArchived);
-}
-
-export function isSessionBusyOrArchived(
-	session: SessionInfo | undefined,
-): boolean {
-	return isSessionBusy(session) || isSessionArchived(session);
 }
 
 const idleModelKey = (
@@ -434,8 +425,11 @@ function armTimer(
 function clearSession(member: IdleMember, sessionID: string): void {
 	cancelTimer(member, sessionID);
 	member.sent.delete(sessionID);
+	member.requests.delete(sessionID);
+	member.stepSent.delete(sessionID);
 	member.context.delete(sessionID);
 	member.deferredSubagents.delete(sessionID);
+	member.midTurnBlocked.delete(sessionID);
 	bumpEpoch(member, sessionID);
 }
 
@@ -460,15 +454,12 @@ async function performIdleCompaction(
 	session: SessionInfo,
 	sessionID: string,
 	settings: ContextWatchSettings,
-	epoch: number,
-): Promise<void> {
-	const aborted = (): boolean =>
-		member.stopped || epochOf(member, sessionID) !== epoch;
+	aborted: () => boolean,
+): Promise<boolean> {
 	const compactModel = settings.compactModel;
 	if (!compactModel) {
-		if (aborted()) return;
-		await compactPlain(member, sessionID);
-		return;
+		if (aborted()) return false;
+		return await compactPlain(member, sessionID);
 	}
 	const sessionCommand: SessionCommands = member.ctx.session;
 	if (
@@ -481,9 +472,8 @@ async function performIdleCompaction(
 				`${PREFIX} idle compaction: compact model override skipped: host lacks session.switchModel/session.get; using default compaction.`,
 			);
 		}
-		if (aborted()) return;
-		await compactPlain(member, sessionID);
-		return;
+		if (aborted()) return false;
+		return await compactPlain(member, sessionID);
 	}
 
 	const original = modelRefFromInfo(session.model);
@@ -491,14 +481,12 @@ async function performIdleCompaction(
 		console.error(
 			`${PREFIX} idle compaction: session ${sessionID} has no model; using default compaction.`,
 		);
-		if (aborted()) return;
-		await compactPlain(member, sessionID);
-		return;
+		if (aborted()) return false;
+		return await compactPlain(member, sessionID);
 	}
 	if (sameModelRef(original, compactModel)) {
-		if (aborted()) return;
-		await compactPlain(member, sessionID);
-		return;
+		if (aborted()) return false;
+		return await compactPlain(member, sessionID);
 	}
 
 	const compact = compactModel as ModelRef;
@@ -514,7 +502,7 @@ async function performIdleCompaction(
 				err,
 			);
 		}
-		return;
+		return false;
 	}
 	if (aborted()) {
 		await restoreModel(
@@ -523,7 +511,7 @@ async function performIdleCompaction(
 			original,
 			"idle compact model restore failed",
 		);
-		return;
+		return false;
 	}
 
 	const pendingEntry: PendingOverride = {
@@ -556,7 +544,7 @@ async function performIdleCompaction(
 				"idle compact model restore failed",
 			);
 		}
-		return;
+		return false;
 	}
 	if (member.stopped) {
 		if (member.pending.get(sessionID) === pendingEntry) {
@@ -568,21 +556,27 @@ async function performIdleCompaction(
 				"idle compact model restore failed",
 			);
 		}
-		return;
+		return false;
 	}
+	return true;
 }
 
 async function attemptIdleCompact(
 	member: IdleMember,
 	sessionID: string,
 	armedAt?: number,
+	atStep = false,
 ): Promise<void> {
 	if (member.stopped) return;
 	if (member.firing.has(sessionID)) return;
+	if (atStep && member.midTurnBlocked.has(sessionID)) return;
 	member.firing.add(sessionID);
 	const epoch = epochOf(member, sessionID);
+	// A step-boundary check runs on the event loop while the next request's
+	// context hook may already reset the idle request time; that activity must
+	// not cancel a due mid-turn compaction.
 	const aborted = (): boolean =>
-		member.stopped || epochOf(member, sessionID) !== epoch;
+		member.stopped || (!atStep && epochOf(member, sessionID) !== epoch);
 	try {
 		const settings = member.getSettings(sessionID);
 		if ((member.context.get(sessionID) ?? 0) < settings.idleCompactMinTokens) {
@@ -595,15 +589,27 @@ async function attemptIdleCompact(
 		) {
 			return;
 		}
+		if (
+			atStep &&
+			armedAt !== undefined &&
+			!hasPerModelTimeouts(settings) &&
+			typeof settings.idleCompactMinutes === "number"
+		) {
+			const minutes = settings.idleCompactMinutes;
+			if (!(minutes > 0) || Date.now() - armedAt < minutes * 60_000) {
+				return;
+			}
+		}
 		const fetched = await fetchSession(member, sessionID);
 		if (aborted() || !fetched) return;
 		const { session, parentID } = fetched;
-		if (isSessionBusyOrArchived(session)) return;
+		if (isSessionArchived(session)) return;
 		if (parentID && !settings.idleCompactSubagents) return;
 		const timing = await idleTiming(member, settings, session.model);
 		if (aborted() || !timing || !(timing.intervalMs > 0)) return;
 		const effectiveMs = timing.intervalMs;
 		if (armedAt !== undefined && Date.now() - armedAt < effectiveMs) {
+			if (atStep) return;
 			if (aborted()) return;
 			armTimer(
 				member,
@@ -612,6 +618,13 @@ async function attemptIdleCompact(
 				armedAt,
 				effectiveMs / 60_000,
 			);
+			return;
+		}
+		if (
+			atStep &&
+			armedAt !== undefined &&
+			Date.now() - armedAt >= timing.lifetimeMs
+		) {
 			return;
 		}
 		if ((member.context.get(sessionID) ?? 0) < settings.idleCompactMinTokens) {
@@ -636,11 +649,19 @@ async function attemptIdleCompact(
 		}
 		member.context.delete(sessionID);
 		member.compactAttempting.add(sessionID);
+		let compacted = false;
 		try {
-			await performIdleCompaction(member, session, sessionID, settings, epoch);
+			compacted = await performIdleCompaction(
+				member,
+				session,
+				sessionID,
+				settings,
+				aborted,
+			);
 		} finally {
 			member.compactAttempting.delete(sessionID);
 		}
+		if (atStep && !compacted) member.midTurnBlocked.add(sessionID);
 	} catch (err) {
 		if (!member.stopped) {
 			console.error(`${PREFIX} idle compaction failed for ${sessionID}:`, err);
@@ -654,10 +675,27 @@ function onStepEnded(
 	member: IdleMember,
 	sessionID: string,
 	tokens: StepTokens | undefined,
+	createdAt?: number,
 ): void {
 	if (member.stopped || !sessionID) return;
 	if (member.compacting.has(sessionID)) return;
 	member.context.set(sessionID, sessionTokenTotal(tokens));
+	const sent = stepRequestTime(member, sessionID, createdAt);
+	if (sent === undefined) {
+		member.stepSent.delete(sessionID);
+	} else {
+		member.stepSent.set(sessionID, sent);
+	}
+}
+
+async function onStepBoundary(
+	member: IdleMember,
+	sessionID: string,
+): Promise<void> {
+	if (member.stopped || !sessionID) return;
+	const sent = member.stepSent.get(sessionID);
+	if (sent === undefined) return;
+	await attemptIdleCompact(member, sessionID, sent, true);
 }
 
 function onActivity(member: IdleMember, sessionID: string): void {
@@ -669,8 +707,29 @@ function onActivity(member: IdleMember, sessionID: string): void {
 
 function onRequest(member: IdleMember, sessionID: string): void {
 	if (member.stopped || !sessionID) return;
-	member.sent.set(sessionID, Date.now());
+	const now = Date.now();
+	member.sent.set(sessionID, now);
+	const history = member.requests.get(sessionID) ?? [];
+	history.push(now);
+	if (history.length > 32) history.splice(0, history.length - 32);
+	member.requests.set(sessionID, history);
 	onActivity(member, sessionID);
+}
+
+/** The request time that produced a step ending at `createdAt`. */
+function stepRequestTime(
+	member: IdleMember,
+	sessionID: string,
+	createdAt: number | undefined,
+): number | undefined {
+	const history = member.requests.get(sessionID);
+	if (!history || history.length === 0) return member.sent.get(sessionID);
+	if (createdAt === undefined) return history[history.length - 1];
+	for (let i = history.length - 1; i >= 0; i--) {
+		const time = history[i];
+		if (time !== undefined && time <= createdAt) return time;
+	}
+	return history[history.length - 1];
 }
 
 async function onExecutionEnded(
@@ -678,6 +737,7 @@ async function onExecutionEnded(
 	sessionID: string,
 ): Promise<void> {
 	if (member.stopped || !sessionID) return;
+	member.midTurnBlocked.delete(sessionID);
 	cancelTimer(member, sessionID);
 	bumpEpoch(member, sessionID);
 	const epoch = epochOf(member, sessionID);
@@ -711,8 +771,8 @@ async function onExecutionEnded(
 	}
 	const now = Date.now();
 	const due = sent + timing.intervalMs;
-	// Like warming: a turn still running when due is acted on as soon as it
-	// ends, unless it outlasted the cache.
+	// A turn still running when due is acted on at the next step boundary, or
+	// as soon as it ends, unless it outlasted the cache.
 	if (now >= due && now >= sent + timing.lifetimeMs) return;
 	armTimer(member, sessionID, due, sent, timing.intervalMs / 60_000);
 }
@@ -829,7 +889,10 @@ async function cleanup(member: IdleMember): Promise<void> {
 	}
 	member.context.clear();
 	member.sent.clear();
+	member.requests.clear();
+	member.stepSent.clear();
 	member.deferredSubagents.clear();
+	member.midTurnBlocked.clear();
 	member.compactAttempting.clear();
 	member.firing.clear();
 	member.epochs.clear();
@@ -851,7 +914,13 @@ export interface IdleAutoCompact {
 	contextTokens(sessionID: string): number | undefined;
 	trackedSessions(): string[];
 	onSettingsChanged(): Promise<void>;
-	onStepEnded(sessionID: string, tokens: StepTokens | undefined): void;
+	onStepEnded(
+		sessionID: string,
+		tokens: StepTokens | undefined,
+		createdAt?: number,
+	): void;
+	/** A step ended mid-execution: compact here when the idle timeout is due. */
+	onStepBoundary(sessionID: string): Promise<void>;
 	/** A model request is about to be sent. */
 	onRequest(sessionID: string): void;
 	onActivity(sessionID: string): void;
@@ -875,8 +944,11 @@ export async function startIdleAutoCompact(
 		context: new Map(),
 		timers: new Map(),
 		sent: new Map(),
+		requests: new Map(),
+		stepSent: new Map(),
 		deferredSubagents: new Set(),
 		firing: new Set(),
+		midTurnBlocked: new Set(),
 		epochs: new Map(),
 		warnedCompactUnsupported: false,
 		warnedOverrideUnsupported: false,
@@ -888,7 +960,9 @@ export async function startIdleAutoCompact(
 		contextTokens: (sessionID) => member.context.get(sessionID),
 		trackedSessions: () => trackedSessions(member),
 		onSettingsChanged: () => onSettingsChanged(member),
-		onStepEnded: (sessionID, tokens) => onStepEnded(member, sessionID, tokens),
+		onStepEnded: (sessionID, tokens, createdAt) =>
+			onStepEnded(member, sessionID, tokens, createdAt),
+		onStepBoundary: (sessionID) => onStepBoundary(member, sessionID),
 		onRequest: (sessionID) => onRequest(member, sessionID),
 		onActivity: (sessionID) => onActivity(member, sessionID),
 		onExecutionEnded: (sessionID) => onExecutionEnded(member, sessionID),

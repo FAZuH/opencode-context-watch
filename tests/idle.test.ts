@@ -14,7 +14,6 @@ import { join } from "node:path";
 import {
 	IDLE_COMPACT_MIN_TOKENS,
 	isSessionArchived,
-	isSessionBusy,
 	sessionIdleTimestamp,
 	sessionTokenTotal,
 } from "../src/idle";
@@ -57,7 +56,6 @@ interface FakeSession {
 	tokens?: StepTokens;
 	time?: {
 		idle?: number | string;
-		busy?: boolean | number | string;
 		archived?: boolean | number | string;
 	};
 }
@@ -101,9 +99,14 @@ const sessionEvent = (
 	extra: Record<string, unknown> = {},
 ): PluginEvent => ({ type, data: { sessionID, ...extra } });
 
-const stepEnded = (sessionID: string, tokens: unknown): PluginEvent => ({
+const stepEnded = (
+	sessionID: string,
+	tokens: unknown,
+	created?: number,
+): PluginEvent => ({
 	type: "session.step.ended",
 	data: { sessionID, tokens },
+	...(created === undefined ? {} : { created }),
 });
 
 const highTokens = (over: Partial<StepTokens> = {}): StepTokens => ({
@@ -450,17 +453,8 @@ describe("idle token and time helpers", () => {
 		).toBe(10);
 	});
 
-	test("live epoch-millisecond busy, idle, and archived semantics", () => {
+	test("live epoch-millisecond idle and archived semantics", () => {
 		const info = (time: SessionInfo["time"]): SessionInfo => ({ time });
-		expect(isSessionBusy(info({ idle: 2_000, busy: 1_000 }))).toBe(false);
-		expect(isSessionBusy(info({ idle: 1_000, busy: 2_000 }))).toBe(true);
-		expect(isSessionBusy(info({ busy: 2_000 }))).toBe(true);
-		expect(isSessionBusy(info({ busy: 0 }))).toBe(false);
-		expect(isSessionBusy(info({ busy: false }))).toBe(false);
-		expect(isSessionBusy(info({ idle: 9_999, busy: true }))).toBe(true);
-		expect(isSessionBusy(info({ idle: 2_000, busy: "false" }))).toBe(false);
-		expect(isSessionBusy(info({ idle: 2_000, busy: "1000" }))).toBe(false);
-		expect(isSessionBusy(info({ busy: "1700000000000" }))).toBe(true);
 		expect(isSessionArchived(info({ archived: true }))).toBe(true);
 		expect(isSessionArchived(info({ archived: 0 }))).toBe(false);
 		expect(isSessionArchived(info({ archived: 1_700_000_000_000 }))).toBe(true);
@@ -794,25 +788,168 @@ describe("idle auto-compaction", () => {
 		expect(fake.calls.compact).toEqual([{ sessionID: "subagent" }]);
 	});
 
-	test("timer fire skips missing, busy, archived, or now-below-threshold sessions", async () => {
+	test("timer fire skips missing, archived, or now-below-threshold sessions", async () => {
 		const fake = await start({
 			sessions: [
-				withRecord("busy"),
 				withRecord("archived"),
 				withRecord("lowered"),
 				withRecord("live"),
 			],
 		});
 		await schedule(fake, "missing");
-		await schedule(fake, "busy");
 		await schedule(fake, "archived");
 		await schedule(fake, "lowered");
 		await schedule(fake, "live");
 		await fake.emit(stepEnded("lowered", { input: 100_000 }));
-		recordOf(fake.records, "busy").time = { busy: BASE };
 		recordOf(fake.records, "archived").time = { archived: 123 };
 		await fake.advance(5 * MINUTE);
 		expect(compactedIds(fake)).toEqual(["live"]);
+	});
+
+	test("a long step past the idle timeout compacts at the step boundary mid-turn", async () => {
+		const fake = await start({
+			options: { idleCompactMinutes: 4 },
+			sessions: [withRecord("s1")],
+		});
+		await fake.context("s1");
+		await fake.advance(4.5 * MINUTE);
+		await fake.emit(stepEnded("s1", highTokens()));
+		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
+		expect(fake.calls.synthetic).toEqual([]);
+		expect(fake.calls.prompt).toEqual([]);
+	});
+
+	test("a step boundary anchors to the step's request after a later request resets the latest one", async () => {
+		const fake = await start({
+			options: { idleCompactMinutes: 4 },
+			sessions: [withRecord("s1")],
+		});
+		await fake.context("s1");
+		await fake.advance(4.2 * MINUTE);
+		await fake.context("s1");
+		await fake.emit(stepEnded("s1", highTokens(), BASE + 4.1 * MINUTE));
+		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
+		expect(fake.calls.synthetic).toEqual([]);
+	});
+
+	test("a step created before its requests falls back to the latest request time", async () => {
+		const fake = await start({
+			options: { idleCompactMinutes: 4 },
+			sessions: [withRecord("s1")],
+		});
+		await fake.context("s1");
+		await fake.advance(4.2 * MINUTE);
+		await fake.context("s1");
+		await fake.emit(stepEnded("s1", highTokens(), BASE - 10_000));
+		expect(fake.calls.compact).toEqual([]);
+		expect(fake.calls.synthetic).toEqual([]);
+	});
+
+	test("a step before the idle timeout keeps the turn-end timer", async () => {
+		const fake = await start({
+			options: { idleCompactMinutes: 4 },
+			sessions: [withRecord("s1")],
+		});
+		await fake.context("s1");
+		await fake.advance(2 * MINUTE);
+		const getsBefore = fake.calls.get;
+		const listsBefore = fake.listCalls.length;
+		await fake.emit(stepEnded("s1", highTokens()));
+		expect(fake.calls.compact).toEqual([]);
+		expect(fake.calls.get).toBe(getsBefore);
+		expect(fake.listCalls.length).toBe(listsBefore);
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		await fake.advance(2 * MINUTE);
+		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
+	});
+
+	test("a step past the cache lifetime does not compact even when idle is due", async () => {
+		const fake = await start({
+			options: { idleCompactMinutes: 4 },
+			sessions: [withRecord("s1")],
+		});
+		await fake.context("s1");
+		await fake.advance(6 * MINUTE);
+		await fake.emit(stepEnded("s1", highTokens()));
+		expect(fake.calls.compact).toEqual([]);
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		await fake.advance(10 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+	});
+
+	test("a subagent step boundary obeys idleCompactSubagents", async () => {
+		const fake = await start({
+			rpc: true,
+			options: { idleCompactMinutes: 4, idleCompactSubagents: false },
+			sessions: [withRecord("sub", { parentID: "parent-1" })],
+		});
+		await fake.context("sub");
+		await fake.advance(4.5 * MINUTE);
+		await fake.emit(stepEnded("sub", highTokens()));
+		expect(fake.calls.compact).toEqual([]);
+		await fake.writeSetting("idleCompactSubagents", true);
+		await fake.emit(stepEnded("sub", highTokens()));
+		expect(fake.calls.compact).toEqual([{ sessionID: "sub" }]);
+	});
+
+	test("a step boundary skips idle compaction while a compaction is active", async () => {
+		const fake = await start({
+			options: { idleCompactMinutes: 4 },
+			sessions: [withRecord("s1")],
+		});
+		await fake.context("s1");
+		await fake.emit(stepEnded("s1", highTokens()));
+		await fake.emit(sessionEvent("session.compaction.started", "s1"));
+		await fake.advance(4.5 * MINUTE);
+		await fake.emit(stepEnded("s1", highTokens()));
+		expect(fake.calls.compact).toEqual([]);
+	});
+
+	test("a failed mid-turn idle compaction does not retry on the next step", async () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const fake = await start({
+				options: { idleCompactMinutes: 4 },
+				sessions: [withRecord("s1")],
+				compactError: new Error("admission boom"),
+			});
+			await fake.context("s1");
+			await fake.advance(4.5 * MINUTE);
+			await fake.emit(stepEnded("s1", highTokens()));
+			expect(fake.calls.compact).toHaveLength(1);
+
+			await fake.advance(0.25 * MINUTE);
+			await fake.emit(stepEnded("s1", highTokens()));
+			expect(fake.calls.compact).toHaveLength(1);
+
+			fake.setCompactError(undefined);
+			await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+			await fake.context("s1");
+			await fake.advance(4.5 * MINUTE);
+			await fake.emit(stepEnded("s1", highTokens()));
+			expect(fake.calls.compact).toHaveLength(2);
+		} finally {
+			error.mockRestore();
+		}
+	});
+
+	test("a mid-turn idle compaction applies the compact model and posts no continuation", async () => {
+		const fake = await start({
+			options: { idleCompactMinutes: 4, compactModel: FAST },
+			sessions: [withRecord("s1", { model: BIG })],
+		});
+		await fake.context("s1");
+		await fake.advance(4.5 * MINUTE);
+		await fake.emit(stepEnded("s1", highTokens()));
+		expect(fake.calls.switchModel).toEqual([{ sessionID: "s1", model: FAST }]);
+		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
+		expect(fake.calls.synthetic).toEqual([]);
+		expect(fake.calls.prompt).toEqual([]);
+
+		await fake.emit(sessionEvent("session.compaction.ended", "s1"));
+		expect(recordOf(fake.records, "s1").model).toEqual(BIG);
+		expect(fake.calls.synthetic).toEqual([]);
+		expect(fake.calls.prompt).toEqual([]);
 	});
 
 	test("session deleted, compaction started, ended, and failed clear pending timers and context", async () => {
@@ -1183,8 +1320,7 @@ describe("idle auto-compaction", () => {
 					},
 				},
 				sessions: [withRecord("s1", { model: DEEPSEEK })],
-				getFailure: (call) =>
-					call === 2 && failAtFire ? new Error("fire get boom") : undefined,
+				getFailure: () => (failAtFire ? new Error("fire get boom") : undefined),
 			});
 			await schedule(fake, "s1");
 			failAtFire = true;
@@ -1843,7 +1979,6 @@ describe("idle timer follows the prompt cache like session warming", () => {
 			],
 		});
 		await turn(fake, 0, "parent");
-		recordOf(fake.records, "child").time = { busy: BASE };
 		await fake.context("child");
 		await fake.emit(stepEnded("child", highTokens()));
 		await fake.advance(4 * MINUTE);

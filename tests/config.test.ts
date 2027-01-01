@@ -176,7 +176,7 @@ describe("resolveOptions", () => {
 			"2. Call the compact_context tool to compact now and continue.",
 		);
 		expect(DEFAULTS.message).toContain(
-			"the plugin compacts this session itself after the current turn ends, at the compaction threshold",
+			"the plugin compacts this session itself at the compaction threshold, at the next step boundary or when the turn ends",
 		);
 		expect(DEFAULTS.message).toContain(
 			"warning at {warnPercent}% of the {window}-token window or {warnTokens} tokens; automatic compaction at {compactAt} tokens",

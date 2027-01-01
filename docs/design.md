@@ -14,7 +14,9 @@ rows were probed on 2.3.0 (2026-11-20; see
 [the API findings](research/2026-11-20-compact-tool-api.md)); the model-switch
 and session-model rows come from the 2.3.0 promise API; the
 `experimental.step` hook row was live-probed on 2.6.7 (2026-12-29); the
-`session.synthetic` row was live-probed on 2.7.0 (2026-12-30).
+`session.synthetic` row was live-probed on 2.7.0 (2026-12-30); mid-turn
+compaction from the `session.step.ended` handler was harness-probed on 2.7.0
+(2027-01-01).
 
 | Member | Shape | Used for |
 |--------|-------|----------|
@@ -23,8 +25,8 @@ and session-model rows come from the 2.3.0 promise API; the
 | `ctx.session.hook("context", cb)` | resolves `{ dispose() }`; event has `sessionID`, `model: { id, providerID, variant }`, `messages` | the per-request warning |
 | `event.messages` | mutable array; appending `{ role: "user", content: [{ type: "text", text }] }` is accepted | carrying the warning to the model |
 | `ctx.session.hook("experimental.step", cb)` | live-probed on 2.6.7 (2026-12-29); runs before the `context` hook of each step; event has `sessionID`, `first`, and a mutable `messages` array; pushing `{ text, description?, metadata? }` records a synthetic transcript entry and sends it to the model as a user message without enqueuing in the inbox, waking the session, or counting as a prompt | the warning session notice on a rearm rise |
-| `ctx.event.subscribe({ signal })` | async iterable of `{ type, data }`; `session.step.ended` data has `sessionID` and `tokens` | the usage cache, idle context, and window latch re-arm |
-| `session.execution.succeeded/failed/interrupted` | event stream entries carrying `data.sessionID` | arm the idle timer when a turn ends above the token threshold, and run the pending window threshold compaction once at turn end |
+| `ctx.event.subscribe({ signal })` | async iterable of `{ type, data, created?, id?, durable?, location? }` (live-probed on 2.7.0: `created` is host epoch ms, used to anchor a step to its request); `session.step.ended` data has `sessionID` and `tokens` | the usage cache, idle context and step-boundary check, window step-boundary compaction check, and latch re-arm |
+| `session.execution.succeeded/failed/interrupted` | event stream entries carrying `data.sessionID` | arm the idle timer when a turn ends above the token threshold, and run the window threshold compaction fallback when the step boundary could not decide |
 | `session.status`, `session.execution.started`, `session.inbox.enqueued` | event stream entries carrying `data.sessionID`; `session.status` carries `status.type` `busy`, `retry`, or `idle` | cancel a pending idle timer; track session state (`session.status`) and execution start time (`session.execution.started`) |
 | `session.created`, `session.renamed` | event stream entries carrying session metadata (`sessionID`, `title`, `parentID`, `agent`, `model`, `location.directory`) and renamed `title` | track session metadata for snapshots |
 | `session.compaction.started/ended/failed` | event stream entries carrying `data.sessionID`; started may carry a string `reason` | suppress warnings, reset the pre-compaction sample, clear idle timer/context, re-arm the window latch on end/failure, track compaction metadata |
@@ -32,7 +34,7 @@ and session-model rows come from the 2.3.0 promise API; the
 | `ctx.rpc.register(contract, handlers)` | resolves `{ events: { emit(type, data) } }`; optional on hosts without RPC | the sidebar's `status`, `idleStatus`, `snapshot`, `getSettings`, `setSetting`, `getSessionSettings`, `setSessionOverride`, `resetSessionOverride`, and `resetSessionAllOverrides` methods; `changed`, `idleChanged`, `activityChanged`, `settingsChanged`, and `overridesChanged` events |
 | `await ctx.tool.transform(cb)` | resolves `{ dispose() }`; `cb(editor)` is synchronous and `editor.add(definition)` registers a tool | the `compact_context` tool |
 | tool `execute(input, context)` | `context.sessionID` is the calling session; returns `{ content: string }` | session resolution and the result |
-| `await ctx.session.compact({ sessionID })` | admits a compaction and wakes the runner; rejects with `CompactionConflictError` | start the compaction |
+| `await ctx.session.compact({ sessionID })` | admits a compaction and wakes the runner; rejects with `CompactionConflictError`; from a `session.step.ended` handler during an execution it queues in the inbox and runs at the next step boundary, keeping the execution active | start the compaction |
 | `await ctx.session.switchModel({ sessionID, model })` | `model: { providerID, id, variant? }`; applies from the next model call | switch to the compact model and restore the original |
 | `ctx.session.get({ sessionID })` | resolves the session record (wrapped as `{ data }` by the service client); its `model` is `{ id, providerID, variant }` (`id` may contain slashes, `variant` optional), optional `parentID` is a non-empty string for subagent sessions, `tokens` is cumulative, and `time` carries numeric epoch-ms `idle`/`busy` (busy > idle means busy; idle > busy means idle; a newly busy session has `busy` and no `idle`; boolean compatibility is kept) and `archived` | original model, window/status fallback, subagent detection, idle fire-time checks |
 | `await ctx.session.synthetic({ sessionID, text, resume: true, delivery: "steer" })` | live-probed on 2.7.0 (2026-12-30); stores a `type: "synthetic"` message that the model reads as a user turn and starts the agent unless `resume` is false; omitting `description` and `metadata` keeps it hidden in Rune (no transcript line or user bubble) | post the hidden `continue` after compaction |
@@ -200,12 +202,17 @@ instead of throwing into the session loop.
 When a session's context reaches its compaction threshold (`windowTokens` when
 set, otherwise the model's context window), the plugin compacts the session itself
 instead of relying on the model to call `compact_context`. The `context` and
-`experimental.step` hooks and `session.step.ended` only feed the sample and
-clear the re-arm latch when usage drops below the compaction threshold; they never
-compact.
-The compaction runs from the execution terminal event
-(`session.execution.succeeded`, `.failed`, or `.interrupted`), after the turn
-and its tool calls have ended.
+`experimental.step` hooks only feed the sample and clear the re-arm latch when
+usage drops below the compaction threshold; they never compact. The
+`session.step.ended` event feeds the sample and then checks the threshold: at or
+above it the plugin admits the compaction through `compactWithContinue`. The
+host queues the admission and runs the compaction at the next step boundary
+between model steps, so the execution stays active and the hidden `continue`
+resumes it. The step check uses `windowTokens` when set, otherwise the model
+window cached from the latest request hook (`lastWindow`); the execution
+terminal event (`session.execution.succeeded`, `.failed`, or `.interrupted`)
+remains the fallback when the step boundary could not decide, and may read the
+session model through `session.get`.
 
 It reuses `compactWithContinue` from `src/compact.ts`: `session.compact`, the
 hidden `continue` steer continuation, and the `compactModel`
@@ -215,8 +222,8 @@ does not start while the session is compacting, holding a pending override, or
 already attempting a compaction. One per-session latch allows one compaction
 per crossing; it is a process-wide claim shared by every loaded plugin instance
 (keyed by session ID and the plugin settings file), because each location's
-instance receives the same execution-end event. The same claim guards the
-`continue` enqueue, and `compactWithContinue` also holds a short process-wide
+instance receives the same step and execution-end events. The same claim guards
+the `continue` enqueue, and `compactWithContinue` also holds a short process-wide
 admission claim across `compact` + continuation so concurrent callers cannot both
 admit. The crossing claim re-arms on `session.compaction.ended`,
 `session.compaction.failed`, when a sample drops below the compaction threshold,
@@ -228,9 +235,9 @@ It is gated by effective `thresholdCompact`; for a subagent session it also
 follows effective `compactSubagents` (not `idleCompactSubagents`, which gates
 idle auto-compaction only). Per-session overrides on the owner session apply to
 the session and its subagents through the existing owner resolution, read fresh
-at turn end. The warning notice and injection still fire at `warnPercent` and
-`warnTokens` as before; the default message and README state that the plugin
-compacts automatically at the compaction threshold.
+at the step boundary and turn end. The warning notice and injection still fire
+at `warnPercent` and `warnTokens` as before; the default message and README
+state that the plugin compacts automatically at the compaction threshold.
 
 ### Subagent threshold gate (`compactSubagents`)
 
@@ -248,8 +255,8 @@ including window threshold auto-compaction, separately from
   assessment, warning injection, session notices, `lastWarned` updates, and
   verbose logs for a subagent session (usage/window tracking and compaction
   suppression still run, so sidebar status stays accurate), the window
-  threshold auto-compaction skips the subagent at turn end, and
-  `compact_context` returns
+  threshold auto-compaction skips the subagent at the step boundary and turn
+  end, and `compact_context` returns
   `compact_context is disabled for subagent sessions.` before calling
   `session.compact` or the continuation.
 - With `true`, subagent sessions warn and compact exactly like root sessions,
@@ -401,7 +408,7 @@ separate from the normal threshold gate `compactSubagents`.
 Timers are memory-only. No startup/reload sweep, no `session.list` call, no
 persisted watermarks or `ctx.storage` use, and no historical session is
 scheduled: restart/reload/cleanup drops timers, and only a later turn end arms
-again. The plugin keeps a per-session idle context size from
+a timer again. The plugin keeps a per-session idle context size from
 `session.step.ended` as `input + output + cache.read + cache.write` (reasoning
 excluded; missing or malformed buckets read as zero) and ignores
 `session.step.ended` while that session is compacting. `session.idle` and
@@ -423,24 +430,38 @@ get a timer. Activity cancels a pending timer: `session.status` with
 busy/retry, `session.execution.started`, `session.inbox.enqueued`, and a
 `context` hook call; activity and deletion also drop a deferred subagent.
 Activity, deletion, compaction clear events, and a new schedule bump a
-per-session epoch so an in-flight attempt aborts.
+per-session epoch so an in-flight timer-fire attempt aborts.
+
+While an execution is running, each `session.step.ended` also checks the idle
+due at that safe boundary: it anchors the check to the request that produced the
+step (using the event's host `created` time when a later request already reset
+the latest request time), and when at least the effective timeout has passed
+since that request and the cache lifetime has not expired, it admits the idle
+compaction at the step boundary even though the execution is still active. The
+step-boundary attempt ignores the activity epoch bump from the next request and
+does not arm a timer or retry a failure. A step before the due time leaves the
+post-turn timer to handle it.
 
 When the timer fires it re-reads live settings, verifies the context is still
 at or above `settings.idleCompactMinTokens`, re-reads the session with
 `session.get` for a fresh lookup and
-effective timeout (it must exist), checks busy/archived, and skips subagent
+effective timeout (it must exist), checks archived, and skips subagent
 sessions (`parentID` non-empty, direct or `{ data }` envelope) unless
 `idleCompactSubagents` is `true` at fire time. With a non-empty
 `idleCompactByModel`, a fresh record without a resolvable model skips rather
 than falling back to the global timeout, so a transient miss cannot fire earlier
 than the per-model timeout.
-Busy uses the live numeric semantics (`busy > idle` or busy with no idle is
-busy; `idle > busy` is idle; boolean compatibility kept); `archived` true or
-nonzero skips. It also skips sessions compacting or holding a pending/in-flight
-compaction override. Before admission it clears the session's tracked context,
+A busy session is not skipped: the host queues an admitted compaction to the
+next safe boundary. Archived (`archived` true or nonzero, with the live numeric
+semantics kept for compatibility) skips. It also skips sessions compacting or
+holding a pending/in-flight compaction override. Before admission it clears the
+session's tracked context,
 then calls `session.compact({ sessionID })` only and never `session.synthetic`
-or `session.prompt`, so idle auto-compaction never posts a `continue` message. A failed compaction
-does not retry until a later turn records a qualifying step.
+or `session.prompt`, so idle auto-compaction never posts a `continue` message. A
+failed compaction does not retry until a later turn records a qualifying step.
+
+A mid-turn admission that fails is blocked for the rest of that execution (until
+the turn ends), so a failing host does not retry on every step.
 
 On a live settings or session-override change, `onSettingsChanged`
 re-evaluates every armed timer against that session's effective settings:
@@ -624,7 +645,7 @@ session ID) and never treat `null` as reset.
 | `sidebar` | `true` | Show the TUI sidebar section. |
 | `compactModel` | `null` | Model ref `{ providerID, id, variant? }` for manual `compact_context` and idle auto-compaction; `null` disables model switching. |
 | `idleCompactMinutes` | `"auto"` | Minutes from the last request before idle auto-compaction; `"auto"` is 90% of the model `cache.ttl`, else 4 minutes; `0` disables. |
-| `idleCompactMinTokens` | `200000` | Minimum context tokens required at turn end and at fire; `0` removes the floor. |
+| `idleCompactMinTokens` | `200000` | Minimum context tokens required at turn end, at a step boundary, and at fire; `0` removes the floor. |
 | `idleCompactByModel` | `{}` | Map `"providerID/id"` to minutes overriding the default; `0` disables that model. Keys are trimmed and split on the first `/`. |
 | `idleCompactSubagents` | `false` | Allow idle auto-compaction of subagent sessions (`parentID` non-empty). |
 | `compactSubagents` | `false` | Allow threshold warnings, `compact_context`, and window auto-compaction for subagent sessions; separate from idle auto-compaction. Host auto-compaction is outside plugin control. |
@@ -647,14 +668,16 @@ these lines are only visible in a service log or terminal run.
   never throw out of the drain loop, which would kill the only usage source.
 - Idle auto-compaction logs and drops a failed switch or compaction admission,
   restores the compact-model override immediately when needed, and does not
-  retry until a later turn records a qualifying step.
+  retry until a later turn records a qualifying step. A failed mid-turn attempt
+  is blocked for the rest of that execution (until the turn ends).
 - Window threshold auto-compaction logs a failed admission or switch and keeps
   its per-session latch until a compaction event, a below-window sample, or
   session deletion clears it, so a failing host does not loop. A host without
   `session.compact` and no continuation (`session.synthetic`/`session.prompt`) logs once and skips.
 - Idle scheduling skips sessions below `idleCompactMinTokens` context tokens; at fire it skips
-  missing, busy/archived, below-threshold, compacting, pending, and (by default)
-  subagent sessions without retrying on later timers.
+  missing, archived, below-threshold, compacting, pending, and (by default)
+  subagent sessions without retrying on later timers. A busy session is not
+  skipped; the host queues the admitted compaction to the next safe boundary.
 - A missing or failing `session.get` during subagent detection falls back to
   root/unknown so root warning and `compact_context` behavior keeps working;
   the cached lookup is cleared on `session.deleted` and cleanup.
@@ -695,10 +718,14 @@ exclusion, compaction-step ignoring, memory-only cleanup/no sweep/no storage,
 activity cancellation, per-model and zero timeouts, subagent gate and live
 toggle, failed-compaction no-retry, and the no-continue compact-model path.
 `tests/plugin.test.ts` also covers window threshold auto-compaction: crossing
-the window compacts once at turn end (not on step or context hooks), no double
-compaction, re-arm after a compaction or a below-window sample, `thresholdCompact`
-and `compactSubagents` gating, owner override inheritance, and the compact-model
-override path.
+the window compacts once at the step boundary (mid-turn), with the
+execution-end fallback when no cached model window exists, no second compaction
+across several above-threshold steps, re-arm after a compaction or a below-window
+sample, `thresholdCompact` and `compactSubagents` gating, owner override
+inheritance, and the compact-model override path. `tests/idle.test.ts` covers
+the idle step-boundary mid-turn check, its request-time anchoring through the
+event `created` time, cache-expiry skip, subagent gate, compact-model override,
+mid-turn failure block, and busy compaction without a continuation.
 
 `dev.sh` is synced from `~/Projects/project-ops` (the `typescript` module).
 Never hand-edit or delete it here. Change it centrally and run

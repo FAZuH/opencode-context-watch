@@ -999,24 +999,77 @@ describe("window threshold auto-compaction", () => {
 		warnTokens: 10_000_000,
 	};
 
-	test("compacts once at the window after the turn ends, not mid-turn", async () => {
+	test("compacts at the step boundary once the sample crosses the threshold", async () => {
 		const fake = await start({ options: OPTIONS, models: MODELS });
 		await fake.emit(stepEnded("s1", CROSSING));
-		expect(fake.calls().compact).toEqual([]);
+		expect(fake.calls().compact).toEqual([{ sessionID: "s1" }]);
+		expect(fake.calls().synthetic).toEqual([
+			{ sessionID: "s1", text: "continue", resume: true, delivery: "steer" },
+		]);
+		expect(fake.calls().prompt).toEqual([]);
 
 		const messages = await fake.request({ sessionID: "s1" });
 		expect(injectedText(messages)).toContain(
 			"automatic compaction at 300,000 tokens",
 		);
-		expect(fake.calls().compact).toEqual([]);
-		expect(fake.calls().synthetic).toEqual([]);
-		expect(fake.calls().prompt).toEqual([]);
-
 		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect(fake.calls().compact).toEqual([{ sessionID: "s1" }]);
+	});
+
+	test("compacts mid-turn at the model window using the cached request window", async () => {
+		const fake = await start({
+			options: { warnPercent: 0.77, warnTokens: 10_000_000 },
+			models: MODELS,
+		});
+		await fake.request({ sessionID: "s1" });
+		await fake.emit(stepEnded("s1", { input: 100_000, output: 0 }));
 		expect(fake.calls().compact).toEqual([{ sessionID: "s1" }]);
 		expect(fake.calls().synthetic).toEqual([
 			{ sessionID: "s1", text: "continue", resume: true, delivery: "steer" },
 		]);
+	});
+
+	test("turn end still compacts when no step boundary threshold was known", async () => {
+		const fake = await start({
+			options: { warnPercent: 0.77, warnTokens: 10_000_000 },
+			models: MODELS,
+			sessionModel: { providerID: "acme", id: "big" },
+		});
+		await fake.emit(stepEnded("s1", { input: 100_000, output: 0 }));
+		expect(fake.calls().compact).toEqual([]);
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		expect(fake.calls().compact).toEqual([{ sessionID: "s1" }]);
+		expect(fake.calls().synthetic).toHaveLength(1);
+	});
+
+	test("several steps above the threshold in one execution compact once", async () => {
+		const fake = await start({ options: OPTIONS, models: MODELS });
+		await fake.emit(stepEnded("s1", CROSSING));
+		await fake.emit(stepEnded("s1", { input: 320_000 }));
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		await fake.emit(stepEnded("s1", { input: 340_000 }));
+		expect(fake.calls().compact).toEqual([{ sessionID: "s1" }]);
+		expect(fake.calls().synthetic).toHaveLength(1);
+	});
+
+	test("an active compaction blocks the step boundary until it ends", async () => {
+		const fake = await start({ options: OPTIONS, models: MODELS });
+		await fake.emit(sessionEvent("session.compaction.started", "s1"));
+		await fake.emit(stepEnded("s1", CROSSING));
+		expect(fake.calls().compact).toEqual([]);
+		await fake.emit(sessionEvent("session.compaction.ended", "s1"));
+		await fake.emit(stepEnded("s1", CROSSING));
+		expect(fake.calls().compact).toEqual([{ sessionID: "s1" }]);
+	});
+
+	test("a fresh crossing after a compaction ends compacts at the next step", async () => {
+		const fake = await start({ options: OPTIONS, models: MODELS });
+		await fake.emit(stepEnded("s1", CROSSING));
+		expect(fake.calls().compact).toHaveLength(1);
+		await fake.emit(sessionEvent("session.compaction.ended", "s1"));
+		await fake.emit(stepEnded("s1", { input: 310_000 }));
+		expect(fake.calls().compact).toHaveLength(2);
+		expect(fake.calls().synthetic).toHaveLength(2);
 	});
 
 	test("does not start a second compaction for the same crossing", async () => {
