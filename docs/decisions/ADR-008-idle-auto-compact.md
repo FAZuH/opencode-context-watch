@@ -167,8 +167,9 @@ of that execution (until the turn ends), so a failing host does not loop.
 
 `session.compaction.started`, `.ended`, `.failed`, and `session.deleted`
 clear the timer, tracked context, and epoch. A failed compaction therefore does
-not retry until a later turn's step records at least `200_000` context tokens
-and the turn ends. Manual `compact_context` behavior is unchanged and still
+not retry until a later turn records at least `200_000` context tokens at a
+step boundary while the idle wait is due or at the turn end. Manual
+`compact_context` behavior is unchanged and still
 posts `continue`. Busy sessions are not skipped at fire time: the host queues
 an admitted compaction to the next safe boundary.
 
