@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Development helper script
 # Usage: ./dev.sh [command1] [command2] ...
-#   commands: format | lint | typecheck | test | bundle | all | help
+#   commands: format | lint | typecheck | test | bundle | ci | all | help
 #   plus any commands provided by modules (scripts/dev-*.sh, dev/*.sh, dev-*.sh)
 #   Multiple commands can be specified and will execute left to right
 
@@ -71,6 +71,17 @@ cmd_bundle() {
 }
 dev_desc bundle "Build bundle with \"bun build src/index.ts --outdir dist\""
 
+cmd_ci() {
+    inf "Running CI checks..."
+    bun install --frozen-lockfile
+    bunx biome format .
+    bunx biome check .
+    bunx tsc --noEmit
+    bun build src/index.ts --outdir dist
+    scs "CI checks completed"
+}
+dev_desc ci "Run the same checks as CI"
+
 cmd_all() {
     inf "Running all tasks..."
     cmd_format
@@ -131,6 +142,7 @@ Examples:
   ./dev.sh typecheck               # Run typecheck
   ./dev.sh test                    # Run tests
   ./dev.sh bundle                  # Build bundle
+  ./dev.sh ci                      # Run the same checks as CI
   ./dev.sh format lint             # Format then lint
   ./dev.sh all                     # Run format, lint, typecheck, test, bundle
 
