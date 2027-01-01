@@ -161,6 +161,8 @@ export default {
 			getTokens: (sessionID) => usageTotal(usage.get(sessionID)),
 			getCompactionThreshold: (sessionID, settings) =>
 				compactionThresholdOf(sessionID, settings),
+			getStepCompactionThreshold: (sessionID, settings) =>
+				compactionThreshold(settings.windowTokens, lastWindow.get(sessionID)),
 			getSettings: (sessionID) => effectiveSettingsFor(sessionID),
 			isSubagent: (sessionID) => subagents.isSubagent(sessionID),
 		});
@@ -532,11 +534,18 @@ export default {
 		const compactionThresholdOf = async (
 			sessionID: string,
 			settings: ContextWatchSettings,
-		): Promise<number | undefined> =>
-			compactionThreshold(
+		): Promise<number | undefined> => {
+			if (
+				typeof settings.windowTokens === "number" &&
+				settings.windowTokens > 0
+			) {
+				return settings.windowTokens;
+			}
+			return compactionThreshold(
 				settings.windowTokens,
 				await modelWindowOf(sessionID),
 			);
+		};
 
 		const emitOverridesChanged = async (sessionID: string) => {
 			if (!rpc) return;
@@ -875,18 +884,7 @@ export default {
 					if (!step.tokens) continue;
 					usage.set(step.sessionID, step.tokens);
 					lastStepAt.set(step.sessionID, Date.now());
-					if (windowCompact.hasTriggered(step.sessionID)) {
-						const settings = await effectiveSettingsFor(step.sessionID);
-						const threshold = await compactionThresholdOf(
-							step.sessionID,
-							settings,
-						);
-						windowCompact.noteSample(
-							step.sessionID,
-							usageTotal(step.tokens),
-							threshold,
-						);
-					}
+					await windowCompact.onStepEnded(step.sessionID);
 					await publish(step.sessionID);
 				}
 			} catch (err) {
