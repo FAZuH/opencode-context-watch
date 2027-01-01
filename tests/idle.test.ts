@@ -56,7 +56,6 @@ interface FakeSession {
 	tokens?: StepTokens;
 	time?: {
 		idle?: number | string;
-		busy?: boolean | number | string;
 		archived?: boolean | number | string;
 	};
 }
@@ -789,25 +788,22 @@ describe("idle auto-compaction", () => {
 		expect(fake.calls.compact).toEqual([{ sessionID: "subagent" }]);
 	});
 
-	test("timer fire skips missing, archived, or now-below-threshold sessions and compacts a busy one", async () => {
+	test("timer fire skips missing, archived, or now-below-threshold sessions", async () => {
 		const fake = await start({
 			sessions: [
-				withRecord("busy"),
 				withRecord("archived"),
 				withRecord("lowered"),
 				withRecord("live"),
 			],
 		});
 		await schedule(fake, "missing");
-		await schedule(fake, "busy");
 		await schedule(fake, "archived");
 		await schedule(fake, "lowered");
 		await schedule(fake, "live");
 		await fake.emit(stepEnded("lowered", { input: 100_000 }));
-		recordOf(fake.records, "busy").time = { busy: BASE };
 		recordOf(fake.records, "archived").time = { archived: 123 };
 		await fake.advance(5 * MINUTE);
-		expect(compactedIds(fake)).toEqual(["busy", "live"]);
+		expect(compactedIds(fake)).toEqual(["live"]);
 	});
 
 	test("a long step past the idle timeout compacts at the step boundary mid-turn", async () => {
@@ -836,6 +832,19 @@ describe("idle auto-compaction", () => {
 		expect(fake.calls.synthetic).toEqual([]);
 	});
 
+	test("a step created before its requests falls back to the latest request time", async () => {
+		const fake = await start({
+			options: { idleCompactMinutes: 4 },
+			sessions: [withRecord("s1")],
+		});
+		await fake.context("s1");
+		await fake.advance(4.2 * MINUTE);
+		await fake.context("s1");
+		await fake.emit(stepEnded("s1", highTokens(), BASE - 10_000));
+		expect(fake.calls.compact).toEqual([]);
+		expect(fake.calls.synthetic).toEqual([]);
+	});
+
 	test("a step before the idle timeout keeps the turn-end timer", async () => {
 		const fake = await start({
 			options: { idleCompactMinutes: 4 },
@@ -843,8 +852,12 @@ describe("idle auto-compaction", () => {
 		});
 		await fake.context("s1");
 		await fake.advance(2 * MINUTE);
+		const getsBefore = fake.calls.get;
+		const listsBefore = fake.listCalls.length;
 		await fake.emit(stepEnded("s1", highTokens()));
 		expect(fake.calls.compact).toEqual([]);
+		expect(fake.calls.get).toBe(getsBefore);
+		expect(fake.listCalls.length).toBe(listsBefore);
 		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
 		await fake.advance(2 * MINUTE);
 		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
@@ -1966,7 +1979,6 @@ describe("idle timer follows the prompt cache like session warming", () => {
 			],
 		});
 		await turn(fake, 0, "parent");
-		recordOf(fake.records, "child").time = { busy: BASE };
 		await fake.context("child");
 		await fake.emit(stepEnded("child", highTokens()));
 		await fake.advance(4 * MINUTE);

@@ -589,6 +589,17 @@ async function attemptIdleCompact(
 		) {
 			return;
 		}
+		if (
+			atStep &&
+			armedAt !== undefined &&
+			!hasPerModelTimeouts(settings) &&
+			typeof settings.idleCompactMinutes === "number"
+		) {
+			const minutes = settings.idleCompactMinutes;
+			if (!(minutes > 0) || Date.now() - armedAt < minutes * 60_000) {
+				return;
+			}
+		}
 		const fetched = await fetchSession(member, sessionID);
 		if (aborted() || !fetched) return;
 		const { session, parentID } = fetched;
@@ -718,7 +729,7 @@ function stepRequestTime(
 		const time = history[i];
 		if (time !== undefined && time <= createdAt) return time;
 	}
-	return history[0];
+	return history[history.length - 1];
 }
 
 async function onExecutionEnded(
