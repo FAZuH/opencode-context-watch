@@ -880,11 +880,16 @@ export default {
 					// kill the only usage source for the rest of the session.
 					const step = event.data as Partial<StepEndedData> | undefined;
 					if (!step || typeof step.sessionID !== "string") continue;
-					idle.onStepEnded(step.sessionID, step.tokens);
+					idle.onStepEnded(step.sessionID, step.tokens, event.created);
 					if (!step.tokens) continue;
 					usage.set(step.sessionID, step.tokens);
 					lastStepAt.set(step.sessionID, Date.now());
-					await windowCompact.onStepEnded(step.sessionID);
+					const windowAdmitted = await windowCompact.onStepEnded(
+						step.sessionID,
+					);
+					if (!windowAdmitted && !windowCompact.hasTriggered(step.sessionID)) {
+						await idle.onStepBoundary(step.sessionID);
+					}
 					await publish(step.sessionID);
 				}
 			} catch (err) {

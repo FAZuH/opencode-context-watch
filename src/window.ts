@@ -182,6 +182,7 @@ export interface WindowAutoCompact {
 		tokens: number | undefined,
 		threshold: number | undefined,
 	): void;
+	hasTriggered(sessionID: string): boolean;
 	/** Compact once at a step boundary when usage is at or above the threshold. */
 	onStepEnded(sessionID: string): Promise<boolean>;
 	/** Fallback: compact once at a turn end when usage is at or above the threshold. */
@@ -217,6 +218,7 @@ export function startWindowAutoCompact(
 	return {
 		noteSample: (sessionID, tokens, threshold) =>
 			noteSample(member, sessionID, tokens, threshold),
+		hasTriggered: (sessionID) => hasWindowCrossing(sessionID),
 		onStepEnded: (sessionID) => compactAtThreshold(member, sessionID, true),
 		onExecutionEnded: (sessionID) =>
 			compactAtThreshold(member, sessionID, false),

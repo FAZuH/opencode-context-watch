@@ -22,6 +22,8 @@ export interface StepEndedData {
 export interface PluginEvent {
 	type: string;
 	data?: unknown;
+	/** Host record time (epoch ms); live-probed on 2.7.0. */
+	created?: number;
 }
 
 export interface ModelInfo {

@@ -794,7 +794,7 @@ describe("idle auto-compaction", () => {
 		expect(fake.calls.compact).toEqual([{ sessionID: "subagent" }]);
 	});
 
-	test("timer fire skips missing, busy, archived, or now-below-threshold sessions", async () => {
+	test("timer fire skips missing, archived, or now-below-threshold sessions and compacts a busy one", async () => {
 		const fake = await start({
 			sessions: [
 				withRecord("busy"),
@@ -812,7 +812,123 @@ describe("idle auto-compaction", () => {
 		recordOf(fake.records, "busy").time = { busy: BASE };
 		recordOf(fake.records, "archived").time = { archived: 123 };
 		await fake.advance(5 * MINUTE);
-		expect(compactedIds(fake)).toEqual(["live"]);
+		expect(compactedIds(fake)).toEqual(["busy", "live"]);
+	});
+
+	test("a long step past the idle timeout compacts at the step boundary mid-turn", async () => {
+		const fake = await start({
+			options: { idleCompactMinutes: 4 },
+			sessions: [withRecord("s1")],
+		});
+		await fake.context("s1");
+		await fake.advance(4.5 * MINUTE);
+		await fake.emit(stepEnded("s1", highTokens()));
+		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
+		expect(fake.calls.synthetic).toEqual([]);
+		expect(fake.calls.prompt).toEqual([]);
+	});
+
+	test("a step before the idle timeout keeps the turn-end timer", async () => {
+		const fake = await start({
+			options: { idleCompactMinutes: 4 },
+			sessions: [withRecord("s1")],
+		});
+		await fake.context("s1");
+		await fake.advance(2 * MINUTE);
+		await fake.emit(stepEnded("s1", highTokens()));
+		expect(fake.calls.compact).toEqual([]);
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		await fake.advance(2 * MINUTE);
+		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
+	});
+
+	test("a step past the cache lifetime does not compact even when idle is due", async () => {
+		const fake = await start({
+			options: { idleCompactMinutes: 4 },
+			sessions: [withRecord("s1")],
+		});
+		await fake.context("s1");
+		await fake.advance(6 * MINUTE);
+		await fake.emit(stepEnded("s1", highTokens()));
+		expect(fake.calls.compact).toEqual([]);
+		await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+		await fake.advance(10 * MINUTE);
+		expect(fake.calls.compact).toEqual([]);
+	});
+
+	test("a subagent step boundary obeys idleCompactSubagents", async () => {
+		const fake = await start({
+			rpc: true,
+			options: { idleCompactMinutes: 4, idleCompactSubagents: false },
+			sessions: [withRecord("sub", { parentID: "parent-1" })],
+		});
+		await fake.context("sub");
+		await fake.advance(4.5 * MINUTE);
+		await fake.emit(stepEnded("sub", highTokens()));
+		expect(fake.calls.compact).toEqual([]);
+		await fake.writeSetting("idleCompactSubagents", true);
+		await fake.emit(stepEnded("sub", highTokens()));
+		expect(fake.calls.compact).toEqual([{ sessionID: "sub" }]);
+	});
+
+	test("a step boundary skips idle compaction while a compaction is active", async () => {
+		const fake = await start({
+			options: { idleCompactMinutes: 4 },
+			sessions: [withRecord("s1")],
+		});
+		await fake.context("s1");
+		await fake.emit(stepEnded("s1", highTokens()));
+		await fake.emit(sessionEvent("session.compaction.started", "s1"));
+		await fake.advance(4.5 * MINUTE);
+		await fake.emit(stepEnded("s1", highTokens()));
+		expect(fake.calls.compact).toEqual([]);
+	});
+
+	test("a failed mid-turn idle compaction does not retry on the next step", async () => {
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const fake = await start({
+				options: { idleCompactMinutes: 4 },
+				sessions: [withRecord("s1")],
+				compactError: new Error("admission boom"),
+			});
+			await fake.context("s1");
+			await fake.advance(4.5 * MINUTE);
+			await fake.emit(stepEnded("s1", highTokens()));
+			expect(fake.calls.compact).toHaveLength(1);
+
+			await fake.advance(0.25 * MINUTE);
+			await fake.emit(stepEnded("s1", highTokens()));
+			expect(fake.calls.compact).toHaveLength(1);
+
+			fake.setCompactError(undefined);
+			await fake.emit(sessionEvent("session.execution.succeeded", "s1"));
+			await fake.context("s1");
+			await fake.advance(4.5 * MINUTE);
+			await fake.emit(stepEnded("s1", highTokens()));
+			expect(fake.calls.compact).toHaveLength(2);
+		} finally {
+			error.mockRestore();
+		}
+	});
+
+	test("a mid-turn idle compaction applies the compact model and posts no continuation", async () => {
+		const fake = await start({
+			options: { idleCompactMinutes: 4, compactModel: FAST },
+			sessions: [withRecord("s1", { model: BIG })],
+		});
+		await fake.context("s1");
+		await fake.advance(4.5 * MINUTE);
+		await fake.emit(stepEnded("s1", highTokens()));
+		expect(fake.calls.switchModel).toEqual([{ sessionID: "s1", model: FAST }]);
+		expect(fake.calls.compact).toEqual([{ sessionID: "s1" }]);
+		expect(fake.calls.synthetic).toEqual([]);
+		expect(fake.calls.prompt).toEqual([]);
+
+		await fake.emit(sessionEvent("session.compaction.ended", "s1"));
+		expect(recordOf(fake.records, "s1").model).toEqual(BIG);
+		expect(fake.calls.synthetic).toEqual([]);
+		expect(fake.calls.prompt).toEqual([]);
 	});
 
 	test("session deleted, compaction started, ended, and failed clear pending timers and context", async () => {
@@ -1183,8 +1299,7 @@ describe("idle auto-compaction", () => {
 					},
 				},
 				sessions: [withRecord("s1", { model: DEEPSEEK })],
-				getFailure: (call) =>
-					call === 2 && failAtFire ? new Error("fire get boom") : undefined,
+				getFailure: () => (failAtFire ? new Error("fire get boom") : undefined),
 			});
 			await schedule(fake, "s1");
 			failAtFire = true;
