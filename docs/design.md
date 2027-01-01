@@ -25,7 +25,7 @@ compaction from the `session.step.ended` handler was harness-probed on 2.7.0
 | `ctx.session.hook("context", cb)` | resolves `{ dispose() }`; event has `sessionID`, `model: { id, providerID, variant }`, `messages` | the per-request warning |
 | `event.messages` | mutable array; appending `{ role: "user", content: [{ type: "text", text }] }` is accepted | carrying the warning to the model |
 | `ctx.session.hook("experimental.step", cb)` | live-probed on 2.6.7 (2026-12-29); runs before the `context` hook of each step; event has `sessionID`, `first`, and a mutable `messages` array; pushing `{ text, description?, metadata? }` records a synthetic transcript entry and sends it to the model as a user message without enqueuing in the inbox, waking the session, or counting as a prompt | the warning session notice on a rearm rise |
-| `ctx.event.subscribe({ signal })` | async iterable of `{ type, data }`; `session.step.ended` data has `sessionID` and `tokens` | the usage cache, idle context, window step-boundary compaction check, and latch re-arm |
+| `ctx.event.subscribe({ signal })` | async iterable of `{ type, data, created?, id?, durable?, location? }` (live-probed on 2.7.0: `created` is host epoch ms, used to anchor a step to its request); `session.step.ended` data has `sessionID` and `tokens` | the usage cache, idle context and step-boundary check, window step-boundary compaction check, and latch re-arm |
 | `session.execution.succeeded/failed/interrupted` | event stream entries carrying `data.sessionID` | arm the idle timer when a turn ends above the token threshold, and run the window threshold compaction fallback when the step boundary could not decide |
 | `session.status`, `session.execution.started`, `session.inbox.enqueued` | event stream entries carrying `data.sessionID`; `session.status` carries `status.type` `busy`, `retry`, or `idle` | cancel a pending idle timer; track session state (`session.status`) and execution start time (`session.execution.started`) |
 | `session.created`, `session.renamed` | event stream entries carrying session metadata (`sessionID`, `title`, `parentID`, `agent`, `model`, `location.directory`) and renamed `title` | track session metadata for snapshots |
@@ -430,24 +430,38 @@ get a timer. Activity cancels a pending timer: `session.status` with
 busy/retry, `session.execution.started`, `session.inbox.enqueued`, and a
 `context` hook call; activity and deletion also drop a deferred subagent.
 Activity, deletion, compaction clear events, and a new schedule bump a
-per-session epoch so an in-flight attempt aborts.
+per-session epoch so an in-flight timer-fire attempt aborts.
+
+While an execution is running, each `session.step.ended` also checks the idle
+due at that safe boundary: it anchors the check to the request that produced the
+step (using the event's host `created` time when a later request already reset
+the latest request time), and when at least the effective timeout has passed
+since that request and the cache lifetime has not expired, it admits the idle
+compaction at the step boundary even though the execution is still active. The
+step-boundary attempt ignores the activity epoch bump from the next request and
+does not arm a timer or retry a failure. A step before the due time leaves the
+post-turn timer to handle it.
 
 When the timer fires it re-reads live settings, verifies the context is still
 at or above `settings.idleCompactMinTokens`, re-reads the session with
 `session.get` for a fresh lookup and
-effective timeout (it must exist), checks busy/archived, and skips subagent
+effective timeout (it must exist), checks archived, and skips subagent
 sessions (`parentID` non-empty, direct or `{ data }` envelope) unless
 `idleCompactSubagents` is `true` at fire time. With a non-empty
 `idleCompactByModel`, a fresh record without a resolvable model skips rather
 than falling back to the global timeout, so a transient miss cannot fire earlier
 than the per-model timeout.
-Busy uses the live numeric semantics (`busy > idle` or busy with no idle is
-busy; `idle > busy` is idle; boolean compatibility kept); `archived` true or
-nonzero skips. It also skips sessions compacting or holding a pending/in-flight
-compaction override. Before admission it clears the session's tracked context,
+A busy session is not skipped: the host queues an admitted compaction to the
+next safe boundary. Archived (`archived` true or nonzero, with the live numeric
+semantics kept for compatibility) skips. It also skips sessions compacting or
+holding a pending/in-flight compaction override. Before admission it clears the
+session's tracked context,
 then calls `session.compact({ sessionID })` only and never `session.synthetic`
-or `session.prompt`, so idle auto-compaction never posts a `continue` message. A failed compaction
-does not retry until a later turn records a qualifying step.
+or `session.prompt`, so idle auto-compaction never posts a `continue` message. A
+failed compaction does not retry until a later turn records a qualifying step.
+
+A mid-turn admission that fails is blocked for the rest of that execution (until
+the turn ends), so a failing host does not retry on every step.
 
 On a live settings or session-override change, `onSettingsChanged`
 re-evaluates every armed timer against that session's effective settings:
@@ -654,14 +668,16 @@ these lines are only visible in a service log or terminal run.
   never throw out of the drain loop, which would kill the only usage source.
 - Idle auto-compaction logs and drops a failed switch or compaction admission,
   restores the compact-model override immediately when needed, and does not
-  retry until a later turn records a qualifying step.
+  retry until a later turn records a qualifying step. A failed mid-turn attempt
+  is blocked for the rest of that execution (until the turn ends).
 - Window threshold auto-compaction logs a failed admission or switch and keeps
   its per-session latch until a compaction event, a below-window sample, or
   session deletion clears it, so a failing host does not loop. A host without
   `session.compact` and no continuation (`session.synthetic`/`session.prompt`) logs once and skips.
 - Idle scheduling skips sessions below `idleCompactMinTokens` context tokens; at fire it skips
-  missing, busy/archived, below-threshold, compacting, pending, and (by default)
-  subagent sessions without retrying on later timers.
+  missing, archived, below-threshold, compacting, pending, and (by default)
+  subagent sessions without retrying on later timers. A busy session is not
+  skipped; the host queues the admitted compaction to the next safe boundary.
 - A missing or failing `session.get` during subagent detection falls back to
   root/unknown so root warning and `compact_context` behavior keeps working;
   the cached lookup is cleared on `session.deleted` and cleanup.
@@ -706,7 +722,10 @@ the window compacts once at the step boundary (mid-turn), with the
 execution-end fallback when no cached model window exists, no second compaction
 across several above-threshold steps, re-arm after a compaction or a below-window
 sample, `thresholdCompact` and `compactSubagents` gating, owner override
-inheritance, and the compact-model override path.
+inheritance, and the compact-model override path. `tests/idle.test.ts` covers
+the idle step-boundary mid-turn check, its request-time anchoring through the
+event `created` time, cache-expiry skip, subagent gate, compact-model override,
+mid-turn failure block, and busy compaction without a continuation.
 
 `dev.sh` is synced from `~/Projects/project-ops` (the `typescript` module).
 Never hand-edit or delete it here. Change it centrally and run

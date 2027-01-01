@@ -8,7 +8,10 @@ Amended 2026-12-18 to replace sweeps/watermarks with memory-only timers after
 the mass historical compaction incident. The timer's start and default are
 amended by [ADR-010](ADR-010-idle-timer-follows-warming.md). Amended 2026-12-29
 to check the subagent gate before arming and to re-arm deferred subagents when a
-live settings or per-session override change turns the gate on.
+live settings or per-session override change turns the gate on. Amended
+2027-01-01: idle compaction no longer waits for a turn to end; a timeout that
+falls due during a running execution compacts at the next safe step boundary,
+and a busy session is no longer skipped at fire time.
 
 ## Date
 
@@ -107,6 +110,16 @@ do not get a timer. The subagent gate is checked before arming: a subagent with
 `idleCompactSubagents` false is not armed and is added to `deferredSubagents`
 instead, so it never shows a countdown that would end in nothing.
 
+While an execution is running, the same due is checked at each safe step
+boundary (`session.step.ended`): the plugin anchors the check to the request
+that produced the step (using the event's host `created` time to choose it when
+the next request has already reset the latest request time), and when at least
+the effective timeout has passed since that request and the prompt cache
+lifetime has not expired, it admits the idle compaction at the step boundary
+even though the execution is still active. The host queues the admission and
+runs the compaction between model steps; no continuation is posted. A step
+before the due time does not arm a timer or compact.
+
 On any live settings or session-override change the plugin re-evaluates armed
 timers against each session's effective settings (cancelling timers whose
 timeout became `0` or whose subagent gate turned off, and moving deadlines when
@@ -121,7 +134,9 @@ Activity cancels a pending timer and bumps the epoch:
 `session.status` with busy or retry, `session.execution.started`,
 `session.inbox.enqueued`, and a `context` hook call. `session.step.ended`
 updates context without cancelling; late step events are handled by the
-fire-time context re-check.
+fire-time context re-check. The mid-turn step-boundary check ignores the
+activity epoch bump from the next request so a due compaction is not cancelled
+by a request that arrives while the check is in flight.
 
 ### Fire-time checks and compaction
 
@@ -131,12 +146,12 @@ effective timeout. A missing, throwing, or empty session lookup skips without
 compacting; when `idleCompactByModel` is non-empty and the fresh record has no
 resolvable model, it also skips rather than assuming the global default, so a
 transient lookup failure cannot fire earlier than a configured per-model
-timeout. It skips busy/archived sessions, skips subagent sessions when
-`parentID` is non-empty and `idleCompactSubagents` is `false` (read from live
-settings), and skips sessions already compacting or holding a pending/in-flight
-compaction override. Busy uses the numeric epoch-ms semantics (`busy > idle`
-or busy with no idle is busy; `idle > busy` is idle; boolean compatibility is
-kept); `archived` true or a nonzero timestamp skips.
+timeout. It skips archived sessions, skips subagent sessions when `parentID` is
+non-empty and `idleCompactSubagents` is `false` (read from live settings), and
+skips sessions already compacting or holding a pending/in-flight compaction
+override. A busy session is not skipped: the host queues an admitted
+compaction to the next safe boundary. `archived` true or a nonzero timestamp
+skips, using the numeric epoch-ms semantics.
 
 Idle auto-compaction calls `ctx.session.compact({ sessionID })` only. It never
 calls `session.synthetic` or `session.prompt`, so it never posts a `continue`
@@ -147,13 +162,15 @@ admission and stores a pending override with `continue: false`; the existing
 `session.compaction.ended` / `.failed` handlers restore the original model
 without continuing. A switch or admission failure is logged, restores the
 original model immediately if needed, and does not retry until a later turn
-records a qualifying step.
+records a qualifying step. A failed mid-turn compaction is blocked for the rest
+of that execution (until the turn ends), so a failing host does not loop.
 
 `session.compaction.started`, `.ended`, `.failed`, and `session.deleted`
 clear the timer, tracked context, and epoch. A failed compaction therefore does
 not retry until a later turn's step records at least `200_000` context tokens
 and the turn ends. Manual `compact_context` behavior is unchanged and still
-posts `continue`.
+posts `continue`. Busy sessions are not skipped at fire time: the host queues
+an admitted compaction to the next safe boundary.
 
 ### Memory-only timers
 
@@ -163,7 +180,7 @@ instance and exist only in memory. There is no startup/reload sweep, no
 shared through `globalThis`. Replacing or removing the plugin drops the state;
 cleanup marks the member stopped, clears all timers/context/firing/attempting
 state, and in-flight work aborts on the stopped/epoch checks. A later setup
-starts empty and schedules only from future turn-end events.
+starts empty and schedules only from future turn-end and step-boundary events.
 
 ## Alternatives Considered
 
@@ -204,9 +221,10 @@ the per-model map keeps the default simple while allowing overrides.
 
 ## Consequences
 
-- Only sessions whose turn ended with at least 200,000 context tokens can be
-  compacted after idle, and only once per armed turn; a reload does not sweep or
-  schedule historical sessions.
+- A session whose last request is followed by the idle timeout with at least
+  200,000 context tokens compacts once, including when a long step in a running
+  turn outlasts the timeout (at that step boundary), without a continuation; a
+  reload does not sweep or schedule historical sessions.
 - The plugin does not read or write idle watermarks, so removing
   `ctx.storage` loses no idle state and no storage warning path remains.
 - `idleCompactSubagents` defaults to skipping subagents while allowing an
@@ -219,4 +237,5 @@ the per-model map keeps the default simple while allowing overrides.
   outside plugin control.
 - The plugin mirrors `opencode-idle-compaction` from
   `vimtor/opencode-plugins` for timer lifetime, context computation,
-  execution-end scheduling, compaction-step ignoring, and subagent gating.
+  turn-end scheduling, compaction-step ignoring, and subagent gating, plus the
+  mid-turn step-boundary check.

@@ -107,7 +107,7 @@ Timers are kept in memory only. Restarting OpenCode drops any armed idle timer, 
 
 ## Idle compaction timing
 
-The wait counts from when the last model request was sent, not from when the turn ended. If a turn runs past the wait but the prompt cache is still alive, the session compacts as soon as the turn ends. If the cache has expired by then, it does not compact. A running background shell or subagent does not delay it. Only activity in the session itself cancels the timer.
+The wait counts from when the last model request was sent, not from when the turn ended. If the wait falls due while a turn is still running (for example a long step or tool call), the session compacts at the next step boundary while the execution stays active; if the turn ends first, it compacts at turn end. If the cache has expired by then, it does not compact. A running background shell or subagent does not delay it. Only activity in the session itself resets the request time.
 
 The wait is deliberately shorter than the prompt-cache lifetime. Resuming a session after its cache has expired re-sends the whole context as uncached input, which is expensive on a large old context, including when a subagent is resumed. Compacting while the cache is warm avoids that bill, so `"auto"` waits 90% of the model's `cache.ttl` (or 4 minutes when the model has none), and a timer whose cache has already expired is not armed or re-armed.
 
